@@ -92,7 +92,7 @@ def test_cached_station_jackknife_matches_brute_force_fixed_grid(monkeypatch):
             full_best = gp
 
     solution = SimpleNamespace()
-    solution.inp = SimpleNamespace(stations=stations, nr=n_stations)
+    solution.inp = SimpleNamespace(stations=stations, nr=n_stations, event={"t": 0.0})
     solution.deviatoric = False
     solution.centroid = full_best
     solution.grid = grid

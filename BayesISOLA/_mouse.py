@@ -2,8 +2,38 @@
 # -*- coding: utf-8 -*-
 
 import os.path
+from copy import copy
 
 from BayesISOLA.MouseTrap import *
+
+def _mouse_response_paz(trace):
+    """Return the original response PAZ in velocity-input convention.
+
+    MouseTrap's synthetic acceleration-step disturbance is a velocity ramp.
+    Its historical transfer function consequently expects counts per velocity.
+    An accelerometer response instead gives counts per acceleration: adding
+    one zero at the origin converts the transfer function to counts per
+    velocity (H_vel = s * H_acc). The original broadband path is unchanged.
+
+    Only the temporary PAZ copy is adjusted. Neither the waveform nor its
+    original StationXML response is modified. No PAZ implies unavailable Mouse
+    screening, not automatically a defective recording.
+    """
+    paz = getattr(trace.stats, "paz", None)
+    response = getattr(trace.stats, "response", None)
+    if paz is None and response is not None:
+        try:
+            paz = response.get_paz()
+        except (ValueError, AttributeError, IndexError):
+            return None
+    if paz is None:
+        return None
+    units = str(getattr(getattr(response, "instrument_sensitivity", None), "input_units", "")).upper().replace(" ", "")
+    if units in {"M/S**2", "M/S^2", "M/S/S", "M/S2"}:
+        paz = copy(paz)
+        paz.zeros = list(paz.zeros) + [0j]
+    return paz
+
 
 def detect_mouse(self, mouse_len = 2.5*60, mouse_onset = 1*60, fit_t1=-20, fit_t2c=0, fit_t2v=1200, figures=None, figures_mkdir=True, update=True):
 	r"""
@@ -26,7 +56,10 @@ def detect_mouse(self, mouse_len = 2.5*60, mouse_onset = 1*60, fit_t1=-20, fit_t
 		st = st0.copy()
 		t_start = max(st[0].stats.starttime, st[1].stats.starttime, st[2].stats.starttime)
 		t_start_origin = self.event['t'] - t_start
-		paz = st[0].stats.paz
+		paz = _mouse_response_paz(st[0])
+		if paz is None:
+			out += '  ' + st[0].stats.station + ': MOUSE unavailable (no poles-and-zeros stage); retaining component flags\n'
+			continue
 		demean(st, t_start_origin)
 		ToDisplacement(st)
 		#error = PrepareRecord(st, t_start_origin) # demean, integrate, check signal-to-noise ratio
@@ -36,7 +69,11 @@ def detect_mouse(self, mouse_len = 2.5*60, mouse_onset = 1*60, fit_t1=-20, fit_t
 		t_len = min(st[0].stats.endtime, st[1].stats.endtime, st[2].stats.endtime) - t_start
 		dt = st[0].stats.delta
 		m1 = mouse(fit_time_before = 50, fit_time_after = 60)
-		m1.create(paz, int(mouse_len/dt), dt, mouse_onset)
+		try:
+			m1.create(paz, int(mouse_len/dt), dt, mouse_onset)
+		except (ValueError, ZeroDivisionError, FloatingPointError) as exc:
+			out += '  ' + st[0].stats.station + ': MOUSE template unavailable (' + str(exc) + '); retaining component flags\n'
+			continue
 		# fit waveform by synthetic m1
 		sta = st[0].stats.station
 		for comp in range(3):

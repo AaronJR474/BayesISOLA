@@ -178,6 +178,12 @@ def attach_xml_paz(st, paz_file=None, inventory=None):
 			)
 
 	for tr in st:
+		# Some accelerometer StationXML responses contain no PolesZeros stage.
+		# ObsPy remove_response uses stats.response directly, so the optional
+		# legacy stats.paz attribute must not be required for these sensors.
+		if not any(type(stage).__name__ == "PolesZerosResponseStage"
+		           for stage in tr.stats.response.response_stages):
+			continue
 		tr.stats.paz = tr.stats.response.get_paz()
 		tr.stats.paz.gain = tr.stats.paz.normalization_factor # VERIFY
 		tr.stats.paz.sensitivity           = tr.stats.response.instrument_sensitivity.value

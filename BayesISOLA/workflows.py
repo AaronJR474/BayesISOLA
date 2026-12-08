@@ -1,6 +1,6 @@
 """High-level workflows for automated BayesISOLA CMT inversion.
 
-Version 0.2.0 extends the validated native BayesISOLA/Axitra inversion with
+Version 0.4.0 extends the validated native BayesISOLA/Axitra inversion with
 bounded adaptive centroid searches, exact discrete posterior outputs, calibrated
 conditional moment-tensor sampling, station-selection controls, fast exact
 fixed-grid station jackknife diagnostics, workflow-level diagnostic figures and
@@ -16,7 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import nullcontext, contextmanager
 import math
 import shutil
 import hashlib
@@ -24,6 +24,12 @@ import io
 import threading
 import time
 import warnings
+import traceback
+import random
+import copy
+import json
+from fractions import Fraction
+from functools import reduce
 
 import numpy as np
 import pandas as pd
@@ -38,9 +44,14 @@ from BayesISOLA._diagnostics import (
     summarize_uncertainty,
 )
 from BayesISOLA._report import write_html_report
+from BayesISOLA.waveform_qc import assess_waveform_quality, normalize_waveform_qc, cached_mouse_quality
+from BayesISOLA._jackknife_consensus import (
+    CONSENSUS_DEFAULTS, COMBINATION_COLUMNS, TENSOR_COLUMNS, normalize_consensus,
+    tensor_use, tensor_distance, angle as _mechanism_angle, collective, informed_sets, FIT_IMPROVEMENT_MIN,
+)
 
 
-__version__ = "0.2.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -614,9 +625,11 @@ def _station_identity(row: Mapping[str, Any]) -> str:
 def _station_drop_mask(table: pd.DataFrame, specification: str) -> np.ndarray:
     """Return the unique station-row mask addressed by one drop specification.
 
-    Accepted forms are ``STA``, ``NET.STA`` and ``NET.STA.LOC``.  Bare or
-    two-field identifiers must resolve to one network/station/location identity;
-    this avoids silently dropping multiple unrelated stations when codes collide.
+    Accepted forms are ``STA``, ``NET.STA`` and ``NET.STA.LOC``. Bare IDs
+    must resolve to one network/station; a matched ``NET.STA`` may address
+    multiple location codes or channel families for that station. An exact
+    ``NET.STA.LOC`` limits the match to that location. Identifiers absent from
+    the selected event are harmless, allowing catalogue-wide exclusion lists.
     """
     specification = str(specification).strip()
     if not specification:
@@ -639,14 +652,52 @@ def _station_drop_mask(table: pd.DataFrame, specification: str) -> np.ndarray:
         )
 
     if not np.any(mask):
-        raise ValueError(f"Requested drop station {specification!r} did not match any retained station.")
-    identities = {_station_identity(row) for row in table.loc[mask].to_dict("records")}
-    if len(identities) != 1:
+        return np.zeros(len(table), dtype=bool)  # persistent exclusion lists may include absent stations
+    sites = {(str(row["network"]).strip(), str(row["station"]).strip()) for row in table.loc[mask].to_dict("records")}
+    if len(sites) != 1:
         raise ValueError(
-            f"Requested drop station {specification!r} is ambiguous across {sorted(identities)}; "
-            "use NET.STA.LOC."
+            f"Requested drop station {specification!r} is ambiguous across {sorted(sites)}; "
+            "specify NET.STA."
         )
     return mask
+
+
+def _split_station_drops(
+    drop_stations: Sequence[str] | str | Mapping[str, Any] | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Normalize manual exclusions to ``(before, after)`` stage sequences.
+
+    A legacy string/list/tuple means ``before``. A mapping accepts only
+    ``before`` and ``after``; omitted or ``None`` stages mean no exclusions.
+    The ``after`` stage is applied to the already thinned network, without
+    replacement or automatic sector backfilling. Unknown keys and invalid
+    identifiers are rejected before waveform acquisition.
+    """
+    if isinstance(drop_stations, Mapping):
+        unknown = set(drop_stations) - {"before", "after"}
+        if unknown:
+            raise ValueError(f"Unknown drop_stations stage(s): {sorted(unknown)}; use before/after.")
+        stages = drop_stations.get("before"), drop_stations.get("after")
+    else:
+        stages = drop_stations, None
+
+    def normalize(value, stage):
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            names = (value,)
+        elif isinstance(value, Mapping):
+            raise TypeError(f"drop_stations[{stage!r}] must be a station ID or sequence of IDs.")
+        else:
+            try:
+                names = tuple(value)
+            except TypeError as exc:
+                raise TypeError(f"drop_stations[{stage!r}] must be a station ID or sequence of IDs.") from exc
+        if any(not isinstance(name, str) or not name.strip() for name in names):
+            raise ValueError(f"drop_stations[{stage!r}] contains an invalid or empty station ID.")
+        return names
+
+    return normalize(stages[0], "before"), normalize(stages[1], "after")
 
 
 def _ensure_station_geometry(
@@ -696,17 +747,27 @@ def _apply_station_controls(
     magnitude: float | None,
     event_lat: float,
     event_lon: float,
+    waveform_qc: Mapping[str, Any] | None = None,
+    azimuth_selection_after_qc: bool = False,
+    after_drop_stations: Sequence[str] | str | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Apply manual drops first, then optional eight-sector azimuthal thinning.
+    """Apply before-drops, optional eight-sector thinning, then after-drops.
 
-    Channel-family ranking is evaluated per station so magnitude/distance-based
-    ``channel_priority`` rules are respected consistently by the azimuth selector.
+    ``drop_stations`` excludes rows before sector ranking, permitting another
+    station in that sector to be selected. ``after_drop_stations`` removes only
+    already selected rows: there is no refill and the minimum station/sector
+    counts are checked again. The returned audit labels exclusions as
+    ``manual_drop`` or ``manual_drop_after``. Channel-family priority is
+    resolved per station, including magnitude/distance-dependent rules.
     """
     table = _coerce_station_df(station_df).reset_index(drop=True)
     table = _ensure_station_geometry(table, event_lat=event_lat, event_lon=event_lon)
     audit = table.copy()
     audit["selection_status"] = "selected"
     audit["selection_reason"] = ""
+    audit["station_id"] = [_station_identity(row) for row in audit.to_dict("records")]
+    audit["sector_rank"] = np.nan
+    audit["reserve_rank"] = np.nan
     audit["azimuth_sector"] = np.floor((audit["azimuth_deg"].astype(float) % 360.0) / 45.0).astype(int)
 
     priority_config = _normalize_channel_priority(channel_priority, channels)
@@ -730,6 +791,8 @@ def _apply_station_controls(
             active = audit.loc[~audit.index.isin(dropped_indices)]
             mask_local = _station_drop_mask(active, specification)
             matched_indices = active.index[np.asarray(mask_local, dtype=bool)].tolist()
+            if not matched_indices:
+                continue  # absent station in a nationwide blacklist
             dropped_indices.update(matched_indices)
             audit.loc[matched_indices, "selection_status"] = "manual_drop"
             audit.loc[matched_indices, "selection_reason"] = f"drop_stations={str(specification).strip()}"
@@ -749,16 +812,27 @@ def _apply_station_controls(
         selected_indices: list[int] = []
         max_per_sector = int(azimuth_config["azimuth_max_stations_per_sector"])
         for _, sector in candidate.groupby("azimuth_sector", sort=True):
-            ordered = sector.sort_values(
-                ["channel_priority_rank", "distance_km", "network", "station", "location"],
-                kind="stable",
-            )
+            columns = ["channel_priority_rank"]
+            ascending = [True]
+            if azimuth_selection_after_qc and "qc_mouse_components" in sector:
+                columns.insert(0, "qc_mouse_components"); ascending.insert(0, False)
+            elif azimuth_selection_after_qc and "qc_components" in sector:
+                columns.insert(0, "qc_components"); ascending.insert(0, False)
+            if (azimuth_selection_after_qc and waveform_qc and waveform_qc.get("snr")
+                    and "qc_snr_db" in sector):
+                columns.append("qc_snr_db"); ascending.append(False)
+            columns += ["distance_km", "network", "station", "location"]
+            ascending += [True, True, True, True]
+            ordered = sector.sort_values(columns, ascending=ascending, kind="stable", na_position="last")
+            audit.loc[ordered.index, "sector_rank"] = np.arange(1, len(ordered)+1)
+            reserve_indices = ordered.index[max_per_sector:]
+            audit.loc[reserve_indices, "reserve_rank"] = np.arange(1, len(reserve_indices)+1)
             selected_indices.extend(ordered.index[:max_per_sector].tolist())
 
         excluded = candidate.index.difference(selected_indices)
         audit.loc[excluded, "selection_status"] = "azimuth_excluded"
         audit.loc[excluded, "selection_reason"] = (
-            f"sector cap={max_per_sector} after channel_priority then distance ranking"
+            f"sector cap={max_per_sector} after available-component, channel and distance ranking"
         )
         candidate = audit.loc[selected_indices].copy()
         if len(candidate) < int(azimuth_config["minimum_stations"]):
@@ -767,8 +841,48 @@ def _apply_station_controls(
                 f"minimum_stations={int(azimuth_config['minimum_stations'])}."
             )
 
+    # Optional manual exclusions after azimuthal selection
+    if after_drop_stations:
+        specifications = (
+            [after_drop_stations]
+            if isinstance(after_drop_stations, str)
+            else list(after_drop_stations)
+        )
+
+        for specification in specifications:
+            mask = _station_drop_mask(candidate, specification)
+            indices = candidate.index[mask]
+
+            audit.loc[indices, "selection_status"] = "manual_drop_after"
+            audit.loc[indices, "selection_reason"] = f"drop_stations.after={specification}"
+
+            candidate = candidate.drop(index=indices)
+
+        minimum = (
+            int(azimuth_config["minimum_stations"])
+            if azimuth_config["azimuth_selection"]
+            else 1
+        )
+
+        if len(candidate) < minimum:
+            raise ValueError(
+                f"After-drop left {len(candidate)} stations "
+                f"(minimum={minimum})."
+            )
+
+        if (
+            azimuth_config["azimuth_selection"]
+            and candidate["azimuth_sector"].nunique()
+            < int(azimuth_config["azimuth_min_sectors"])
+        ):
+            raise ValueError(
+                "After-drop reduced azimuthal coverage below azimuth_min_sectors."
+            )
+            
     selected = table.loc[candidate.index].copy().sort_values("distance_km", ignore_index=True)
-    audit = audit.sort_values(["azimuth_sector", "channel_priority_rank", "distance_km", "network", "station"], ignore_index=True)
+    audit["reserve_eligible"] = audit["selection_status"].eq("azimuth_excluded")
+    audit["active_in_inversion"] = False  # finalized after native preprocessing
+    audit = audit.sort_values(["azimuth_sector", "sector_rank", "channel_priority_rank", "distance_km", "network", "station"], ignore_index=True)
     return selected, audit
 
 
@@ -853,6 +967,7 @@ def _inventory_channel_families(
     magnitude: float | None = None,
     event_lat: float | None = None,
     event_lon: float | None = None,
+    retain_all_families: bool = False,
 ) -> pd.DataFrame:
     """Select one complete three-component family per station from StationXML.
 
@@ -991,7 +1106,7 @@ def _inventory_channel_families(
                         item["location"],
                     )
                 )
-                rows.append(candidates[0])
+                rows.extend(candidates if retain_all_families else candidates[:1])
 
     columns = [
         "network", "station", "location", "channel_prefix", "component_scheme",
@@ -1029,6 +1144,8 @@ def discover_stations(
     channels: Sequence[str] = ("HH?", "BH?", "LH?"),
     channel_priority: ChannelPriority = ("HH", "BH", "LH"),
     taup_model: str = "iasp91",
+    max_download_attempts: int = 3,
+    download_retry_wait_s: float = 60.0,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Discover and select regional three-component stations without waveforms.
 
@@ -1092,11 +1209,17 @@ def discover_stations(
         try:
             label = _client_label(client_spec)
             labels.append(label)
-            fdsn = Client(client_spec) if isinstance(client_spec, str) else client_spec
+            def note_retry(attempt, exc, delay):
+                log_rows.append({"event_id": event_id, "fdsn_client": label, "status": "metadata_retry",
+                                 "reason": str(exc), "download_attempt": attempt, "retry_wait_s": delay})
+            fdsn = _fdsn_retry(lambda: Client(client_spec), attempts=max_download_attempts,
+                               wait_s=download_retry_wait_s, on_retry=note_retry) if isinstance(client_spec, str) else client_spec
             if not callable(getattr(fdsn, "get_stations", None)):
                 raise TypeError("Each client must provide get_stations().")
-            inventory = fdsn.get_stations(latitude=event_lat, longitude=event_lon, minradius=query_min_deg, maxradius=query_max_deg,
-                                          starttime=origin, endtime=origin + 1.0, channel=channel_query, level="channel")
+            inventory = _fdsn_retry(lambda: fdsn.get_stations(latitude=event_lat, longitude=event_lon,
+                minradius=query_min_deg, maxradius=query_max_deg, starttime=origin, endtime=origin + 1.0,
+                channel=channel_query, level="channel"), attempts=max_download_attempts,
+                wait_s=download_retry_wait_s, on_retry=note_retry)
             candidates = _inventory_channel_families(
                 inventory, priority_config, ground_level=ground_level, channels=channel_patterns,
                 magnitude=magnitude, event_lat=event_lat, event_lon=event_lon,
@@ -1292,24 +1415,87 @@ def _raw_inputs_match_request(
 
 
 def _is_retryable_download_error(exc: BaseException) -> bool:
-    """Return whether a station download failure is transient and worth retrying."""
+    """Recognize transient HTTP/transport failures across ObsPy versions."""
     import http.client
+    import urllib.error
+    retry_names = {
+        "FDSNInternalServerException", "FDSNBadGatewayException",
+        "FDSNServiceUnavailableException", "FDSNGatewayTimeoutException",
+        "FDSNTimeoutException", "FDSNTooManyRequestsException", "FDSNNoServiceException",
+        "InternalMSEEDError", "ReadTimeout", "ConnectTimeout", "ConnectionError",
+        "ChunkedEncodingError", "IncompleteRead",
+    }
+    current = exc
+    seen = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        names = {cls.__name__ for cls in type(current).__mro__}
+        if names & {"FDSNNoDataException", "FDSNBadRequestException", "FDSNUnauthorizedException", "FDSNForbiddenException"}:
+            return False
+        if names & retry_names or isinstance(current, (ConnectionError, TimeoutError, http.client.IncompleteRead)):
+            return True
+        code = getattr(current, "status_code", getattr(current, "code", None))
+        if code is None:
+            code = getattr(getattr(current, "response", None), "status_code", None)
+        if code in (429, 500, 502, 503, 504):
+            return True
+        if isinstance(current, urllib.error.URLError) and not isinstance(current, urllib.error.HTTPError):
+            return True
+        if isinstance(current, ValueError) and str(current).startswith("Downloaded files failed validation"):
+            return True
+        # Some ObsPy releases only expose the HTTP status in the message.
+        import re
+        if re.search(r"HTTP(?: Status code:| Error| status)?\s*[:=]?\s*(429|500|502|503|504)\b", str(current), re.I):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
-    from obspy.clients.fdsn.header import (
-        FDSNInternalServerException,
-        FDSNServiceUnavailableException,
-        FDSNTimeoutException,
-        FDSNTooManyRequestsException,
-    )
-    from obspy.io.mseed import InternalMSEEDError
 
-    transient = (FDSNInternalServerException, FDSNServiceUnavailableException, FDSNTimeoutException,
-                 FDSNTooManyRequestsException, InternalMSEEDError, http.client.IncompleteRead,
-                 ConnectionError, TimeoutError)
-    if isinstance(exc, transient):
-        return True
-    # Partial windows from a feed that is still catching up fail coverage validation
-    return isinstance(exc, ValueError) and str(exc).startswith("Downloaded files failed validation")
+def _retry_delay(base_s, attempt, exc=None):
+    """Bounded exponential backoff with jitter; zero is useful for tests."""
+    base_s = float(base_s)
+    cap = max(base_s, 120.)
+    delay = min(cap, base_s * (2 ** min(int(attempt)-1, 10)))
+    if delay:
+        delay = min(cap, delay * random.uniform(0.9, 1.1))
+    headers = getattr(getattr(exc, 'response', None), 'headers', None) or getattr(exc, 'headers', {}) or {}
+    try:
+        delay = max(delay, min(cap, max(0., float(headers.get('Retry-After', 0)))))
+    except (TypeError, ValueError):
+        pass
+    return delay
+
+
+def _fdsn_retry(call, *, attempts=3, wait_s=60., on_retry=None):
+    """Retry only transient failures; return the original successful response."""
+    if int(attempts) < 1 or not np.isfinite(float(wait_s)) or float(wait_s) < 0:
+        raise ValueError('Invalid FDSN retry settings.')
+    for attempt in range(1, int(attempts)+1):
+        try:
+            return call()
+        except Exception as exc:
+            if attempt == int(attempts) or not _is_retryable_download_error(exc):
+                raise
+            delay = _retry_delay(wait_s, attempt, exc)
+            if on_retry is not None:
+                on_retry(attempt, exc, delay)
+            time.sleep(delay)
+
+
+def _sampling_screen(rates, freqmax):
+    """Native inversion needs at least eight samples per shortest period.
+
+    This is a processing guard, not a statement about instrument type or
+    physical usable bandwidth. Valid LH data are retained at 0.08 Hz.
+    """
+    rates = np.asarray(rates, dtype=float)
+    if not rates.size or not np.isfinite(rates).all() or np.any(rates <= 0):
+        return False, 'invalid_native_sampling'
+    if not np.allclose(rates, rates[0], rtol=1e-7, atol=1e-9):
+        return False, 'component_sampling_mismatch'
+    if rates.min() < 8. * float(freqmax) * (1.-1e-9):
+        return False, 'native_sampling_below_8xfreqmax'
+    return True, 'native_sampling_eligible'
 
 
 def get_mseed_stationxml(
@@ -1332,6 +1518,13 @@ def get_mseed_stationxml(
     channels: Sequence[str] = ("HH?", "BH?", "LH?"),
     channel_priority: ChannelPriority = ("HH", "BH", "LH"),
     taup_model: str = "iasp91",
+    waveform_qc: Mapping[str, Any] | bool | None = None,
+    channel_fallback: bool = False,
+    drop_stations: Sequence[str] | str | None = None,
+    mouse_upstream: bool = False,
+    mouse_s: float = 70.0,
+    freqmin: float = 0.02,
+    freqmax: float = 0.05,
     min_depth_km: float = 5.0,
     min_depth_multiplier: float = 0.5,
     max_depth_multiplier: float = 3.0,
@@ -1389,6 +1582,19 @@ def get_mseed_stationxml(
     an earlier service but whose waveform or response request failed. Stations
     unique to later providers are retained normally.
 
+    ``mouse_upstream=True`` evaluates the original BayesISOLA MouseTrap once
+    after raw waveform QC but before committing channel families. ``mouse_s``
+    is the minimum pre-origin support for this evaluation and is included in
+    the cache signature. Fitting is
+    skipped rather than vetoing data when the original MouseTrap pre/post-event
+    support or an instrument PAZ is unavailable. Results are cached beside the
+    raw miniSEED and exported to ``metadata/mouse_qc.csv``; the caller must
+    apply the returned per-component flags if invoking native inversion directly.
+
+    ``drop_stations`` here accepts the legacy before-acquisition station IDs;
+    staged before/after mappings are supported by :func:`run_auto_cmt`, which
+    applies the after exclusions to its final azimuthally selected network.
+
     ``channel_priority`` accepts either the historical ordered prefix sequence or
     the same magnitude/distance rule mapping as :func:`discover_stations`. Because
     the selected three-component family determines the actual FDSN request, rules
@@ -1444,6 +1650,7 @@ def get_mseed_stationxml(
         raise ValueError("channels cannot contain empty patterns.")
     priority_config = _normalize_channel_priority(channel_priority, channel_patterns)
     channel_patterns = tuple(priority_config["query_patterns"])
+    qc_config = normalize_waveform_qc(waveform_qc)
 
     root = Path(output_dir).expanduser()
     waveform_dir, stationxml_dir, metadata_dir, figure_dir = root / "raw" / "waveforms", root / "raw" / "stationxml", root / "metadata", root / "figures"
@@ -1459,6 +1666,14 @@ def get_mseed_stationxml(
     candidate_tables: list[pd.DataFrame] = []
     log_rows: list[dict[str, Any]] = []
 
+    if int(max_download_attempts) < 1 or not np.isfinite(float(download_retry_wait_s)) or float(download_retry_wait_s) < 0:
+        raise ValueError("Invalid FDSN retry settings.")
+    def note_retry(client_label, stage):
+        def report(attempt, exc, delay):
+            log_rows.append({"event_id": event_id, "fdsn_client": client_label,
+                "status": "metadata_retry", "stage": stage, "reason": str(exc),
+                "download_attempt": attempt, "retry_wait_s": delay})
+        return report
     if station_df is None:
         channel_query = ",".join(channel_patterns)
         padding_km = max(1.0, 0.01 * max_radius_km)
@@ -1479,19 +1694,24 @@ def get_mseed_stationxml(
                 continue
             requested_client_labels.append(client_label)
             try:
-                fdsn = Client(client_spec) if isinstance(client_spec, str) else client_spec
+                fdsn = _fdsn_retry(lambda: Client(client_spec), attempts=max_download_attempts,
+                    wait_s=download_retry_wait_s, on_retry=note_retry(client_label, "client_init")) if isinstance(client_spec, str) else client_spec
                 if not callable(getattr(fdsn, "get_stations", None)) or not callable(getattr(fdsn, "get_waveforms", None)):
                     raise TypeError("Each client must provide callable get_stations() and get_waveforms() methods.")
-                inventory = fdsn.get_stations(latitude=event_lat, longitude=event_lon, minradius=query_min_deg, maxradius=query_max_deg,
-                                              starttime=origin, endtime=origin + 1.0, channel=channel_query, level="channel")
+                inventory = _fdsn_retry(lambda: fdsn.get_stations(latitude=event_lat, longitude=event_lon,
+                    minradius=query_min_deg, maxradius=query_max_deg, starttime=origin, endtime=origin + 1.0,
+                    channel=channel_query, level="channel"), attempts=max_download_attempts,
+                    wait_s=download_retry_wait_s, on_retry=note_retry(client_label, "station_discovery"))
                 candidates = _inventory_channel_families(
                     inventory, priority_config, ground_level=ground_level, channels=channel_patterns,
                     magnitude=magnitude, event_lat=event_lat, event_lon=event_lon,
+                    retain_all_families=bool(channel_fallback),
                 )
             except Exception as exc:
+                log_rows.append({"event_id": event_id, "fdsn_client": client_label, "status": "client_failed", "reason": str(exc), "cache_reason": "not_checked"})
+                pd.DataFrame(log_rows).to_csv(metadata_dir / "download_log.csv", index=False)
                 if len(specs) == 1:
                     raise
-                log_rows.append({"event_id": event_id, "fdsn_client": client_label, "status": "client_failed", "reason": str(exc), "cache_reason": "not_checked"})
                 continue
             if candidates.empty:
                 continue
@@ -1506,14 +1726,33 @@ def get_mseed_stationxml(
         candidate_df = _coerce_station_df(station_df)
         for client_spec in specs:
             requested_client_labels.append(_client_label(client_spec))
-            fdsn_clients.append(Client(client_spec) if isinstance(client_spec, str) else client_spec)
+            fdsn_clients.append(_fdsn_retry(lambda: Client(client_spec), attempts=max_download_attempts,
+                wait_s=download_retry_wait_s, on_retry=note_retry(requested_client_labels[-1], "client_init"))
+                if isinstance(client_spec, str) else client_spec)
         if "fdsn_client_index" not in candidate_df.columns:
             candidate_df = candidate_df.copy(); candidate_df["fdsn_client_index"] = 0
         if "fdsn_client" not in candidate_df.columns:
             candidate_df = candidate_df.copy(); candidate_df["fdsn_client"] = requested_client_labels[0]
 
     if candidate_df.empty:
+        pd.DataFrame(log_rows).to_csv(metadata_dir / "download_log.csv", index=False)
         raise ValueError("No candidate stations were discovered or supplied.")
+
+    # Apply permanent station exclusions before downloading any channels.
+    if drop_stations:
+        specifications = [drop_stations] if isinstance(drop_stations, str) else list(drop_stations)
+        for specification in specifications:
+            excluded = _station_drop_mask(candidate_df, specification)
+            candidate_df = candidate_df.loc[~excluded].copy()
+        if candidate_df.empty:
+            raise ValueError("All candidate stations were excluded by drop_stations.")
+
+    # Fallback candidates are ordered by provider, then the event-specific
+    # channel rank. A station contributes at most one successful family.
+    if channel_fallback:
+        candidate_df = candidate_df.sort_values(
+            ["fdsn_client_index", "network", "station", "location", "priority"], kind="stable"
+        ).reset_index(drop=True)
 
     distance_tolerance_km = max(1e-6, 1e-9 * max_radius_km)
     candidate_distances = []
@@ -1596,11 +1835,17 @@ def get_mseed_stationxml(
         location = _normalize_location(row.get("location"))
         return str(row.get("station_id") or f"{row['network']}.{row['station']}.{location or '--'}")
 
+    def _fallback_group_id(row: Mapping[str, Any]) -> str:
+        # Channel families can reside at different FDSN location codes (e.g.
+        # HH.10 and HN.20). Treat them as alternatives at one NET.STA site.
+        return f"{row['network']}.{row['station']}" if channel_fallback else _row_station_id(row)
+
     def _acquire_station(rows: list[dict[str, Any]], attempt: int) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]]]:
         """Try one station's candidate rows in client order (run in a worker thread)."""
         logs: list[dict[str, Any]] = []
         retry_rows: list[dict[str, Any]] = []
         success: dict[str, Any] | None = None
+        rows = sorted(rows, key=lambda row: (int(row.get("fdsn_client_index", 0)), int(row.get("priority", 0))))
         for row in rows:
             client_index = int(row.get("fdsn_client_index", 0))
             if client_index < 0 or client_index >= len(fdsn_clients):
@@ -1611,7 +1856,7 @@ def get_mseed_stationxml(
             location_request = location if location else "--"
             station_id = str(row.get("station_id") or f"{row['network']}.{row['station']}.{location or '--'}")
 
-            if success is not None:
+            if success is not None and (not mouse_upstream or int(success.get("qc_mouse_components", 3)) >= 3):
                 logs.append({**row, "station_id": station_id, "fdsn_client": client_label, "status": "duplicate_client_station",
                                  "reason": "The same network/station/location was already acquired successfully from an earlier client.", "cache_reason": "not_checked"})
                 continue
@@ -1634,6 +1879,11 @@ def get_mseed_stationxml(
                     "distance_km": distance_km, "azimuth_deg": float(azimuth) % 360.0 if np.isfinite(azimuth) else np.nan,
                     "back_azimuth_deg": float(back_azimuth) % 360.0 if np.isfinite(back_azimuth) else np.nan,
                     "p_arrival_s": p_time, "s_arrival_s": s_time, "ground_level": bool(ground_level)}
+            sampling_ok, sampling_reason = _sampling_screen([base.get("sample_rate", np.nan)], freqmax)
+            if not sampling_ok:
+                logs.append({**base, "status": "sampling_excluded", "reason": sampling_reason,
+                             "sampling_compatible": False, "download_attempt": attempt})
+                continue
             _, selected_channels = _row_component_selection(base)
             selected_query = ",".join(selected_channels)
             sample_interval_s = 1.0 / float(base["sample_rate"])
@@ -1675,18 +1925,70 @@ def get_mseed_stationxml(
                             temporary.unlink()
                     retry = attempt < max_download_attempts and _is_retryable_download_error(exc)
                     if retry:
-                        retry_rows.append(row)
+                        retry_rows.append({**row, "_retry_wait_s": _retry_delay(download_retry_wait_s, attempt, exc)})
                     logs.append({**base, "request_starttime": str(request_start), "request_endtime": str(request_end),
                                      "status": "download_retry" if retry else "download_failed", "reason": str(exc),
                                      "cache_reason": cache_reason, "download_attempt": attempt})
                     continue
 
-            successful = {**base, "origin_time": str(origin), "event_lon": event_lon, "event_lat": event_lat, "event_depth_km": event_depth_km,
+            # Raw-count QC happens after coverage/response validation and before
+            # the station is committed. A failed family falls through to the
+            # next available family at the same NET.STA.LOC.
+            qc_result = {}
+            # Sampling must be checked even when optional waveform QC is disabled.
+            if qc_config is not None:
+                try:
+                    raw = read(str(waveform_path), format="MSEED")
+                    selected_raw = raw.__class__()
+                    for channel in selected_channels:
+                        selected_raw += raw.select(network=base["network"], station=base["station"], location=location, channel=channel)
+                    if not selected_raw.get_gaps():
+                        selected_raw.merge(method=0)
+                    sampling_ok, sampling_reason = _sampling_screen([tr.stats.sampling_rate for tr in selected_raw], freqmax)
+                    if not sampling_ok:
+                        logs.append({**base, "status": "sampling_excluded", "reason": sampling_reason,
+                                     "sampling_compatible": False, "download_attempt": attempt})
+                        continue
+                    qc_result = assess_waveform_quality(
+                        selected_raw, magnitude=magnitude, distance_km=distance_km,
+                        channel_prefix=base["channel_prefix"], options=qc_config,
+                        origin_time=origin, p_arrival_s=p_time,
+                        freqmin=freqmin, freqmax=freqmax,
+                    )
+                    qc_result.update(sampling_compatible=True, sampling_reason=sampling_reason,
+                                     native_sampling_rate_hz=float(selected_raw[0].stats.sampling_rate))
+                    if not qc_result["qc_passed"]:
+                        logs.append({**base, **qc_result, "status": "qc_failed", "reason": qc_result["qc_reason"],
+                                     "waveform_path": str(waveform_path), "download_attempt": attempt})
+                        continue
+                    if mouse_upstream:
+                        from BayesISOLA.fileformats import attach_xml_paz
+                        mouse_stream = selected_raw.copy()
+                        attach_xml_paz(mouse_stream, inventory=read_inventory(str(stationxml_path)))
+                        mouse = cached_mouse_quality(
+                            mouse_stream, origin_time=origin, distance_km=distance_km,
+                            waveform_path=waveform_path, stationxml_path=stationxml_path,
+                            mouse_s=mouse_s,
+                        )
+                        qc_result.update(mouse)
+                        if mouse["qc_mouse_status"] == "evaluated" and mouse["qc_mouse_components"] == 0:
+                            logs.append({**base, **qc_result, "status": "qc_failed", "reason": "mouse_all_components",
+                                         "waveform_path": str(waveform_path), "download_attempt": attempt})
+                            continue
+                except Exception as exc:
+                    logs.append({**base, "status": "qc_failed", "reason": f"QC exception: {exc}",
+                                 "waveform_path": str(waveform_path), "download_attempt": attempt})
+                    continue
+
+            successful = {**base, **qc_result, "origin_time": str(origin), "event_lon": event_lon, "event_lat": event_lat, "event_depth_km": event_depth_km,
                           "magnitude": magnitude, "min_radius_km": min_radius_km, "max_radius_km": max_radius_km,
                           "request_starttime": str(request_start), "request_endtime": str(request_end), "waveform_path": str(waveform_path),
                           "stationxml_path": str(stationxml_path), "download_status": status}
-            success = successful
-            logs.append({**base, "request_starttime": str(request_start), "request_endtime": str(request_end),
+            # Prefer three MouseTrap-usable components over a higher-priority
+            # family with only one or two. When tied, retain the first family.
+            if success is None or int(success.get("qc_mouse_components", 3)) < int(successful.get("qc_mouse_components", 3)):
+                success = successful
+            logs.append({**base, **qc_result, "request_starttime": str(request_start), "request_endtime": str(request_end),
                              "status": status, "reason": "", "cache_reason": cache_reason, "download_attempt": attempt})
         return logs, success, retry_rows
 
@@ -1697,23 +1999,22 @@ def get_mseed_stationxml(
     pending_rows = candidate_df.to_dict("records")
     for attempt in range(1, int(max_download_attempts) + 1):
         if attempt > 1:
-            print(
-                f"{len(pending_rows)} station download(s) failed transiently; waiting "
-                f"{float(download_retry_wait_s):.0f}s before attempt {attempt}/{int(max_download_attempts)}."
-            )
-            time.sleep(float(download_retry_wait_s))
+            delay = max([_retry_delay(download_retry_wait_s, attempt - 1)] + [float(r.get("_retry_wait_s", 0)) for r in pending_rows])
+            print(f"{len(pending_rows)} station download(s) failed transiently; waiting {delay:.1f}s before attempt {attempt}/{int(max_download_attempts)}.")
+            time.sleep(delay)
         station_groups: dict[str, list[dict[str, Any]]] = {}
         for row in pending_rows:
             client_index = int(row.get("fdsn_client_index", 0))
             if client_index < 0 or client_index >= len(fdsn_clients):
                 raise ValueError(f"Station row references fdsn_client_index={client_index}, but only {len(fdsn_clients)} active clients exist.")
             station_id = _row_station_id(row)
-            if station_id in successful_station_ids:
+            group_id = _fallback_group_id(row)
+            if group_id in successful_station_ids:
                 client_label = str(row.get("fdsn_client", requested_client_labels[client_index]))
                 log_rows.append({**row, "station_id": station_id, "fdsn_client": client_label, "status": "duplicate_client_station",
                                  "reason": "The same network/station/location was already acquired successfully from an earlier client.", "cache_reason": "not_checked"})
                 continue
-            station_groups.setdefault(station_id, []).append(row)
+            station_groups.setdefault(group_id, []).append(row)
         with ThreadPoolExecutor(max_workers=max(1, int(download_workers))) as executor:
             outcomes = list(executor.map(lambda rows: _acquire_station(rows, attempt), station_groups.values()))
         retry_rows: list[dict[str, Any]] = []
@@ -1722,7 +2023,7 @@ def get_mseed_stationxml(
             retry_rows.extend(station_retry_rows)
             if success is not None:
                 successful_rows.append(success)
-                successful_station_ids.add(str(success["station_id"]))
+                successful_station_ids.add(_fallback_group_id(success))
         if not retry_rows:
             break
         pending_rows = retry_rows
@@ -1741,6 +2042,9 @@ def get_mseed_stationxml(
     download_log = pd.DataFrame(log_rows)
     event_df.to_csv(metadata_dir / "event.csv", index=False)
     download_log.to_csv(metadata_dir / "download_log.csv", index=False)
+    if mouse_upstream and not downloaded.empty:
+        columns = [c for c in downloaded if c.startswith("qc_mouse_") or c in ("station_id", "channel_prefix", "location")]
+        downloaded[columns].to_csv(metadata_dir / "mouse_qc.csv", index=False)
     pd.DataFrame([waveform_window]).to_csv(metadata_dir / "waveform_window.csv", index=False)
 
     if downloaded.empty:
@@ -1800,7 +2104,7 @@ def get_waveform_window(
       origin (4.0 matches BayesISOLA's default noise slice), while ``'none'``
       requests only the negative source-time-shift coverage;
     * ``minimum_pre_event_s`` may impose an independent QC requirement such as
-      the 20 s used by ``detect_mouse``.
+      the configurable ``mouse_s`` requested by native MouseTrap.
 
     Distance can be supplied three ways. ``max_distance_km`` has highest
     precedence. Otherwise a supplied ``station_df`` must contain ``distance_km``
@@ -2013,6 +2317,95 @@ def load_streams_local(
     return loaded_df, pd.DataFrame(log_rows)
 
 
+
+def _qc_local_station_candidates(stations, *, qc_config, channel_fallback,
+                                 channel_priority, channels, magnitude,
+                                 event_lat, event_lon, event_depth_km, origin_time,
+                                 taup_model, freqmin, freqmax, mouse_upstream=False,
+                                 mouse_s=70.0):
+    """Apply the same raw-count QC to local miniSEED alternatives before sectors.
+
+    Local fallback requires one row per available channel family with its own
+    waveform_path and stationxml_path; a single selected-family table cannot
+    recover other channels that were never downloaded.
+    """
+    from obspy import UTCDateTime, read, read_inventory
+    from obspy.taup import TauPyModel
+
+    table = _ensure_station_geometry(_coerce_station_df(stations), event_lat=event_lat, event_lon=event_lon).reset_index(drop=True)
+    priority_config = _normalize_channel_priority(channel_priority, channels)
+    ranks = []
+    for row in table.to_dict("records"):
+        order, _ = _resolve_channel_priority(priority_config, magnitude=magnitude, distance_km=float(row["distance_km"]))
+        ranks.append(order.index(row["channel_prefix"]) if row["channel_prefix"] in order else len(order))
+    table["_qc_priority"] = ranks
+    table = table.sort_values(["_qc_priority", "distance_km"], kind="stable")
+    if channel_fallback:
+        groups = table.groupby(["network", "station"], sort=False)
+    else:
+        groups = [(str(i), group) for i, group in table.groupby(table.index, sort=False)]
+
+    accepted, reports = [], []
+    origin = UTCDateTime(origin_time)
+    taup = TauPyModel(model=taup_model) if qc_config.get("snr") else None
+    for _, group in groups:
+        best = None
+        for row in group.to_dict("records"):
+            row.pop("_qc_priority", None)
+            station_id = f"{row['network']}.{row['station']}.{_normalize_location(row.get('location')) or '--'}"
+            try:
+                wavefile = Path(row["waveform_path"]).expanduser()
+                responsefile = Path(row["stationxml_path"]).expanduser()
+                if not wavefile.is_file() or not responsefile.is_file():
+                    raise FileNotFoundError("Missing miniSEED or StationXML")
+                raw = read(str(wavefile), format="MSEED")
+                _, selected_channels = _row_component_selection(row)
+                triplet = raw.__class__()
+                for ch in selected_channels:
+                    triplet += raw.select(network=str(row['network']), station=str(row['station']),
+                                          location=_normalize_location(row.get('location')), channel=ch)
+                p_time = row.get("p_arrival_s")
+                if p_time is None or pd.isna(p_time):
+                    p_time = _compute_arrivals(taup, float(event_depth_km),
+                        event_lat, event_lon, float(row['station_lat']), float(row['station_lon']))[0] if taup else None
+                if not triplet.get_gaps():
+                    triplet.merge(method=0)
+                sampling_ok, sampling_reason = _sampling_screen([tr.stats.sampling_rate for tr in triplet], freqmax)
+                if not sampling_ok:
+                    reports.append({"station_id": station_id, "channel_prefix":row["channel_prefix"],
+                                    "status":"sampling_excluded", "reason":sampling_reason})
+                    continue
+                qc = assess_waveform_quality(triplet, magnitude=magnitude, distance_km=float(row['distance_km']),
+                    channel_prefix=row['channel_prefix'], options=qc_config, origin_time=origin,
+                    p_arrival_s=p_time, freqmin=freqmin, freqmax=freqmax)
+                qc.update(sampling_compatible=True, sampling_reason=sampling_reason,
+                          native_sampling_rate_hz=float(triplet[0].stats.sampling_rate))
+                if qc["qc_passed"] and mouse_upstream:
+                    from BayesISOLA.fileformats import attach_xml_paz
+                    mouse_stream = triplet.copy()
+                    attach_xml_paz(mouse_stream, inventory=read_inventory(str(responsefile)))
+                    qc.update(cached_mouse_quality(mouse_stream, origin_time=origin,
+                        distance_km=float(row["distance_km"]), waveform_path=wavefile,
+                        stationxml_path=responsefile, mouse_s=mouse_s))
+                    if qc["qc_mouse_status"] == "evaluated" and qc["qc_mouse_components"] == 0:
+                        qc["qc_passed"], qc["qc_reason"] = False, "mouse_all_components"
+                reports.append({"station_id":station_id, "channel_prefix":row["channel_prefix"],
+                    **qc, "status":"qc_passed" if qc["qc_passed"] else "qc_failed", "reason":qc["qc_reason"]})
+                if qc["qc_passed"]:
+                    candidate = {**row, **qc}
+                    if best is None or int(candidate.get("qc_mouse_components", 3)) > int(best.get("qc_mouse_components", 3)):
+                        best = candidate
+                    if channel_fallback and int(best.get("qc_mouse_components", 3)) == 3:
+                        break
+            except Exception as exc:
+                reports.append({"station_id":station_id, "channel_prefix":row.get("channel_prefix"),
+                    "status":"qc_failed", "reason":str(exc)})
+        if best is not None:
+            accepted.append(best)
+    if not accepted:
+        raise ValueError("No local waveform channel families passed waveform_qc; inspect source files and QC reasons.")
+    return pd.DataFrame(accepted).reset_index(drop=True), pd.DataFrame(reports)
+
 def plot_waveform_section(
     station_df: pd.DataFrame | str | Path,
     origin_time,
@@ -2094,40 +2487,48 @@ def plot_waveform_section(
 
     output_file = Path(output_file).expanduser()
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    fig, axes = plt.subplots(1, 3, figsize=(15, 9), dpi=200, sharey=True, constrained_layout=True)
-    for row, stream in prepared:
-        distance_km = float(row["distance_km"])
-        p_time, s_time = float(row.get("p_arrival_s", np.nan)), float(row.get("s_arrival_s", np.nan))
-        for axis, component, trace in zip(axes, "ZNE", stream):
-            amplitude = float(np.nanmax(np.abs(trace.data))) if len(trace.data) else 0.0
-            values = amplitude_scale * np.asarray(trace.data) / amplitude if amplitude > 0 else np.asarray(trace.data)
-            time = trace.times() + float(trace.stats.starttime - origin)
-            axis.plot(time, values + distance_km, linewidth=0.7)
-            if np.isfinite(p_time):
-                axis.plot(p_time, distance_km, marker="|", markersize=5, linestyle="none")
-            if np.isfinite(s_time):
-                axis.plot(s_time, distance_km, marker="|", markersize=5, linestyle="none")
-    for axis, component in zip(axes, "ZNE"):
-        axis.axvline(0.0, linestyle="--", linewidth=0.8)
-        axis.set_title(component)
-        axis.set_xlabel("Time relative to event origin (s)")
-        axis.grid(axis="x", alpha=0.15)
-    axes[0].set_ylabel("Epicentral distance (km)")
-    fig.suptitle("Response-corrected ZNE waveforms before BayesISOLA filtering")
-    fig.savefig(output_file, bbox_inches="tight")
-    if show:
-        try:
-            from IPython import get_ipython
-            from IPython.display import display
+    # Native/third-party plots may leave oversized global Matplotlib fonts.
+    # Keep record-section typography and canvas size independent of plot order.
+    with plt.rc_context({
+        "font.size": 10, "axes.titlesize": 12, "axes.labelsize": 11,
+        "xtick.labelsize": 10, "ytick.labelsize": 10,
+        "figure.titlesize": 14, "figure.labelsize": 11,
+        "savefig.bbox": None,
+    }):
+        fig, axes = plt.subplots(1, 3, figsize=(15, 9), dpi=200, sharey=True, constrained_layout=True)
+        for row, stream in prepared:
+            distance_km = float(row["distance_km"])
+            p_time, s_time = float(row.get("p_arrival_s", np.nan)), float(row.get("s_arrival_s", np.nan))
+            for axis, component, trace in zip(axes, "ZNE", stream):
+                amplitude = float(np.nanmax(np.abs(trace.data))) if len(trace.data) else 0.0
+                values = amplitude_scale * np.asarray(trace.data) / amplitude if amplitude > 0 else np.asarray(trace.data)
+                time = trace.times() + float(trace.stats.starttime - origin)
+                axis.plot(time, values + distance_km, linewidth=0.7)
+                if np.isfinite(p_time):
+                    axis.plot(p_time, distance_km, marker="|", markersize=5, linestyle="none")
+                if np.isfinite(s_time):
+                    axis.plot(s_time, distance_km, marker="|", markersize=5, linestyle="none")
+        for axis, component in zip(axes, "ZNE"):
+            axis.axvline(0.0, linestyle="--", linewidth=0.8)
+            axis.set_title(component)
+            axis.grid(axis="x", alpha=0.15)
+        axes[0].set_ylabel("Epicentral distance (km)")
+        fig.supxlabel("Time relative to event origin (s)", fontsize=11)
+        fig.suptitle("Response-corrected ZNE waveforms before BayesISOLA filtering")
+        fig.savefig(output_file, bbox_inches=None)
+        if show:
+            try:
+                from IPython import get_ipython
+                from IPython.display import display
 
-            if get_ipython() is not None:
-                display(fig)
-            else:
+                if get_ipython() is not None:
+                    display(fig)
+                else:
+                    plt.show()
+            except ImportError:
                 plt.show()
-        except ImportError:
-            plt.show()
 
-    plt.close(fig)
+        plt.close(fig)
     return output_file
 
 
@@ -2166,43 +2567,51 @@ def plot_station_section(
 
     output_file = Path(output_file).expanduser()
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    fig, axes = plt.subplots(1, 3, figsize=(15, 9), dpi=200, sharey=True, constrained_layout=True)
-    origin = data.d.event["t"]
+    # Native/third-party plots may leave oversized global Matplotlib fonts.
+    # Keep record-section typography and canvas size independent of plot order.
+    with plt.rc_context({
+        "font.size": 10, "axes.titlesize": 12, "axes.labelsize": 11,
+        "xtick.labelsize": 10, "ytick.labelsize": 10,
+        "figure.titlesize": 14, "figure.labelsize": 11,
+        "savefig.bbox": None,
+    }):
+        fig, axes = plt.subplots(1, 3, figsize=(15, 9), dpi=200, sharey=True, constrained_layout=True)
+        origin = data.d.event["t"]
 
-    for station, stream in zip(data.d.stations, streams):
-        distance_km = float(station["dist"]) / 1000.0
-        row = metadata_lookup.get((str(station["network"]), str(station["code"]), _normalize_location(station.get("location"))), {})
-        p_time, s_time = float(row.get("p_arrival_s", np.nan)), float(row.get("s_arrival_s", np.nan))
-        for axis, component, trace in zip(axes, "ZNE", stream):
-            amplitude = float(np.nanmax(np.abs(trace.data))) if len(trace.data) else 0.0
-            values = amplitude_scale * np.asarray(trace.data) / amplitude if amplitude > 0 else np.asarray(trace.data)
-            time = trace.times() + float(trace.stats.starttime - origin)
-            axis.plot(time, values + distance_km, linewidth=0.7)
-            if np.isfinite(p_time):
-                axis.plot(p_time, distance_km, marker="|", markersize=5, linestyle="none")
-            if np.isfinite(s_time):
-                axis.plot(s_time, distance_km, marker="|", markersize=5, linestyle="none")
-    for axis, component in zip(axes, "ZNE"):
-        axis.axvline(0.0, linestyle="--", linewidth=0.8)
-        axis.set_title(component)
-        axis.set_xlabel("Time relative to event origin (s)")
-        axis.grid(axis="x", alpha=0.15)
-    axes[0].set_ylabel("Epicentral distance (km)")
-    fig.suptitle("BayesISOLA inversion-ready filtered ZNE waveforms")
-    fig.savefig(output_file, bbox_inches="tight")
-    if show:
-        try:
-            from IPython import get_ipython
-            from IPython.display import display
+        for station, stream in zip(data.d.stations, streams):
+            distance_km = float(station["dist"]) / 1000.0
+            row = metadata_lookup.get((str(station["network"]), str(station["code"]), _normalize_location(station.get("location"))), {})
+            p_time, s_time = float(row.get("p_arrival_s", np.nan)), float(row.get("s_arrival_s", np.nan))
+            for axis, component, trace in zip(axes, "ZNE", stream):
+                amplitude = float(np.nanmax(np.abs(trace.data))) if len(trace.data) else 0.0
+                values = amplitude_scale * np.asarray(trace.data) / amplitude if amplitude > 0 else np.asarray(trace.data)
+                time = trace.times() + float(trace.stats.starttime - origin)
+                axis.plot(time, values + distance_km, linewidth=0.7)
+                if np.isfinite(p_time):
+                    axis.plot(p_time, distance_km, marker="|", markersize=5, linestyle="none")
+                if np.isfinite(s_time):
+                    axis.plot(s_time, distance_km, marker="|", markersize=5, linestyle="none")
+        for axis, component in zip(axes, "ZNE"):
+            axis.axvline(0.0, linestyle="--", linewidth=0.8)
+            axis.set_title(component)
+            axis.grid(axis="x", alpha=0.15)
+        axes[0].set_ylabel("Epicentral distance (km)")
+        fig.supxlabel("Time relative to event origin (s)", fontsize=11)
+        fig.suptitle("BayesISOLA inversion-ready filtered ZNE waveforms")
+        fig.savefig(output_file, bbox_inches=None)
+        if show:
+            try:
+                from IPython import get_ipython
+                from IPython.display import display
 
-            if get_ipython() is not None:
-                display(fig)
-            else:
+                if get_ipython() is not None:
+                    display(fig)
+                else:
+                    plt.show()
+            except ImportError:
                 plt.show()
-        except ImportError:
-            plt.show()
 
-    plt.close(fig)
+        plt.close(fig)
     return output_file
 
 def _get_gf_helpers_module():
@@ -3977,15 +4386,18 @@ def extract_uncertainty_df(
 
 _STATION_JACKKNIFE_DEFAULTS: dict[str, Any] = {
     "jackknife_min_stations": 4,
+    "consensus_values": CONSENSUS_DEFAULTS,
+    "reserve_station_gf": False,
 }
 
 
 def _normalize_station_jackknife(
     station_jackknife: bool | Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Normalize optional single-station fixed-grid jackknife settings."""
+    """Normalize the existing jackknife API and its nested consensus defaults."""
     if station_jackknife is None or station_jackknife is False:
-        return {"enabled": False, **_STATION_JACKKNIFE_DEFAULTS}
+        return {"enabled": False, **_STATION_JACKKNIFE_DEFAULTS,
+                "consensus_values": normalize_consensus()}
     if station_jackknife is True:
         config = dict(_STATION_JACKKNIFE_DEFAULTS)
     elif isinstance(station_jackknife, Mapping):
@@ -4003,6 +4415,10 @@ def _normalize_station_jackknife(
     config["jackknife_min_stations"] = int(config["jackknife_min_stations"])
     if config["jackknife_min_stations"] < 1:
         raise ValueError("jackknife_min_stations must be >= 1.")
+    config["consensus_values"] = normalize_consensus(config["consensus_values"])
+    if not isinstance(config["reserve_station_gf"], (bool, np.bool_)):
+        raise TypeError("reserve_station_gf must be True or False.")
+    config["reserve_station_gf"] = bool(config["reserve_station_gf"])
     return {"enabled": True, **config}
 
 
@@ -4355,6 +4771,7 @@ def compute_station_jackknife(
     *,
     jackknife_min_stations: int = 4,
     threads: int = 1,
+    _parent: Mapping[str, Any] | None = None,
 ) -> pd.DataFrame:
     """Evaluate exact single-station omissions on the final converged grid.
 
@@ -4381,6 +4798,8 @@ def compute_station_jackknife(
         GF-reconstruction fallback. The cached-normal-equation path uses inexpensive
         small-matrix solves and therefore runs serially to avoid executor overhead.
     """
+    # _parent is internal only: use the parent solution and original station
+    # blocks, without modifying native waveform, grid or covariance objects.
     from BayesISOLA.inverse_problem import whiten_covariance_array
     from BayesISOLA.MT_comps import a2mt, decompose
     from BayesISOLA.kagan import kagan_angle_mt
@@ -4416,14 +4835,23 @@ def compute_station_jackknife(
     else:
         d_columns = [np.asarray(d, dtype=float).reshape(-1) for d in d_shifts]
     D = np.column_stack(d_columns)
-    q_total = np.sum(D * D, axis=0)
+    if _parent is not None:
+        omitted = set(_parent['omitted'])
+        blocks = [b for b in blocks if _native_station_id(b['station']) not in omitted]
+        n_active_stations = len(blocks)
+        # Geometry only: native data still use the original station ordering.
+        stations = [dict(st) for st in stations]
+        for st in stations:
+            if _native_station_id(st) in omitted:
+                for c in 'ZNE': st['use'+c] = False
     q_station = [np.sum(D[block["slice"], :] ** 2, axis=0) for block in blocks]
+    q_total = np.sum(q_station, axis=0) if _parent is not None else np.sum(D * D, axis=0)
 
-    full_gp = solution.centroid
+    full_gp = solution.centroid if _parent is None else _parent['cell']
     full_shift_index = int(full_gp["shift_idx"])
     full_a = np.asarray(full_gp["a"], dtype=float).reshape(6, 1)
     full_mt = _moment_tensor_matrix_from_a(full_a)
-    full_decomp = solution.mt_decomp
+    full_decomp = solution.mt_decomp if _parent is None else decompose(a2mt(full_a))
     valid_grid_points = [gp for gp in solution.grid if not gp.get("err")]
 
     # Fast 0.2 path: every grid-point inversion can retain each
@@ -4436,6 +4864,9 @@ def compute_station_jackknife(
         and gp.get("_station_Gtd") is not None
         for gp in valid_grid_points
     )
+
+    if _parent is not None and not cached_fast_path:
+        raise RuntimeError("Conditional jackknife requires cached station normal equations.")
 
     full_station_metrics: dict[int, dict[str, float]] = {}
     stored_full_misfit = float(full_gp["misfit"])
@@ -4583,7 +5014,7 @@ def compute_station_jackknife(
                             best[station_index] = candidate
 
     rows: list[dict[str, Any]] = []
-    for block in blocks:
+    for j, block in enumerate(blocks):
         station_index = block["station_index"]
         station = block["station"]
         n_remaining = n_active_stations - 1
@@ -4596,13 +5027,15 @@ def compute_station_jackknife(
             "network": station.get("network"),
             "station": station.get("code"),
             "location": station.get("location"),
+            "station_id": _station_identity({"network": station.get("network"), "station": station.get("code"), "location": station.get("location")}),
             "n_components": len(used_components),
             "n_stations_remaining": n_remaining,
             "distance_km": float(station.get("dist", np.nan)) / 1000.0,
             "azimuth_deg": station.get("az", np.nan),
             "full_Mw": full_decomp.get("Mw", np.nan),
             "full_depth_km": float(full_gp["z"]) / 1000.0,
-            "full_station_fit": float(np.mean(native_vr)) if native_vr else np.nan,
+            "full_station_fit": float(np.mean(native_vr)) if native_vr and _parent is None else np.nan,
+            "full_station_data_energy_fraction": float(q_station[j][full_shift_index] / q_total[full_shift_index]) if q_total[full_shift_index] > 0 else np.nan,
             "full_station_whitened_rms": full_station_metrics[station_index]["rms"],
             "full_station_misfit_fraction": full_station_metrics[station_index]["fraction"],
         }
@@ -4649,12 +5082,17 @@ def compute_station_jackknife(
 
         gp = candidate["gp"]
         a = candidate["a"]
-        dec = _align_nodal_planes(decompose(a2mt(a)), full_decomp)
-        loo_mt = _moment_tensor_matrix_from_a(a)
         try:
-            kagan = float(kagan_angle_mt(full_mt, loo_mt))
-        except ValueError:
-            kagan = np.nan
+            loo_mt = _moment_tensor_matrix_from_a(a)
+            if not np.isfinite(loo_mt).all() or np.linalg.norm(loo_mt) == 0:
+                raise ValueError("Invalid or zero omission moment tensor.")
+            dec = _align_nodal_planes(decompose(a2mt(a)), full_decomp)
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
+            rows.append({**base, **dict.fromkeys(TENSOR_COLUMNS, np.nan),
+                         "heldout_rms_whitened_residual": np.nan, "kagan_angle_deg": np.nan,
+                         "qc_flags": f"invalid_loo_tensor: {exc}"})
+            continue
+        kagan = _mechanism_angle(full_mt, loo_mt, kagan_angle_mt)
         loo_shift_s = float(data.shifts[int(candidate["shift_index"])])
         full_shift_s = float(full_gp["shift"])
         spatial_shift_km = math.sqrt(
@@ -4672,8 +5110,17 @@ def compute_station_jackknife(
         if n_remaining == jackknife_min_stations:
             qc_flags.append("minimum_station_count")
 
+        q_common = float(q_total[full_shift_index] - q_station[list(best).index(station_index)][full_shift_index])
+        baseline_common_vr = 1.0 - (full_misfit - full_station_metrics[station_index]["misfit"]) / q_common if q_common > 0 else np.nan
         rows.append({
             **base,
+            **dict(zip(TENSOR_COLUMNS, tensor_use(loo_mt))),
+            "loo_x_km": float(gp["x"]) / 1000., "loo_y_km": float(gp["y"]) / 1000.,
+            "loo_centroid_lat": gp.get("lat", np.nan), "loo_centroid_lon": gp.get("lon", np.nan),
+            "loo_centroid_time": str(solution.inp.event["t"] + loo_shift_s),
+            "loo_centroid_time_shift_s": loo_shift_s,
+            "loo_baseline_VR_common": baseline_common_vr,
+            "loo_delta_VR_common": candidate["variance_reduction"] - baseline_common_vr,
             "loo_Mw": dec["Mw"], "delta_Mw": dec["Mw"] - full_decomp["Mw"],
             "loo_depth_km": float(gp["z"]) / 1000.0,
             "delta_depth_km": float(gp["z"] - full_gp["z"]) / 1000.0,
@@ -4702,6 +5149,304 @@ def compute_station_jackknife(
         ["heldout_rms_whitened_residual", "kagan_angle_deg"],
         ascending=[False, False], na_position="last", ignore_index=True,
     )
+
+
+def _network_geometry(table):
+    az = np.sort(pd.to_numeric(table['azimuth_deg'], errors='coerce').dropna().to_numpy(float) % 360.)
+    return len(table), len(np.unique(np.floor(az/45.))), float(np.diff(np.r_[az, az[0]+360.]).max()) if len(az) else np.nan
+
+
+def _replacement_network(pool, active_ids, omitted, selection_options):
+    """Predict a before-drop using the very same sector selector as acquisition."""
+    opts = dict(selection_options)
+    opts['drop_stations'] = tuple(opts.get('drop_stations') or ()) + tuple(omitted)
+    try:
+        selected, _ = _apply_station_controls(pool, **opts)
+        return selected, tuple(sorted(set(_table_ids(selected))-active_ids)), ''
+    except ValueError as exc:
+        return None, (), str(exc)
+
+
+def _attach_replacement_predictions(table, pool, active_ids, selection_options, gf_ids):
+    rows = []
+    for sid in table.station_id:
+        network, replacements, error = _replacement_network(pool, active_ids, (sid,), selection_options)
+        row = dict(replacement_station_ids=','.join(replacements), replacement_status=error or 'predicted',
+                   replacement_gf_available=network is not None and set(_table_ids(network)) <= gf_ids)
+        if network is not None:
+            row.update(zip(('replacement_n_stations','replacement_n_sectors','replacement_azimuthal_gap_deg'), _network_geometry(network)))
+        rows.append(row)
+    cols=['replacement_station_ids','replacement_status','replacement_gf_available','replacement_n_stations','replacement_n_sectors','replacement_azimuthal_gap_deg']
+    return pd.concat([table.reset_index(drop=True), pd.DataFrame(rows, columns=cols)], axis=1)
+
+
+def _station_statistics_context(solution, data, cova):
+    """Pack fixed-grid data norms and native station-block covariance factors."""
+    from BayesISOLA.inverse_problem import whiten_covariance_array
+    stations = solution.inp.stations
+    npts = int(data.npts_slice)
+    blocks = _jackknife_station_blocks(stations, npts)
+    if getattr(cova, 'Cd_inv_shifts', None) or (getattr(cova, 'has_covariance', False) and not getattr(cova,'factorized_noise',False)):
+        raise NotImplementedError('Only no covariance and factorized station-noise covariance are supported.')
+    factors = {'LT': cova.LT, 'LT3': cova.LT3} if getattr(cova, 'factorized_noise', False) else None
+    D = np.column_stack([whiten_covariance_array(d, factors, stations, npts).reshape(-1) if factors else np.asarray(d).reshape(-1) for d in data.d_shifts])
+    return dict(solution=solution, data=data, factors=factors, blocks=blocks, D=D,
+                ids=[_native_station_id(b['station']) for b in blocks],
+                q=np.stack([np.sum(D[b['slice']]**2, axis=0) for b in blocks]))
+
+
+def _statistics_for_grid(ctx, gp, *, cached=True):
+    """Reuse active normal equations, or reconstruct each receiver block once."""
+    from BayesISOLA.inverse_problem import whiten_covariance_array
+    stats = _cached_station_normal_equations(gp, ctx['blocks']) if cached else None
+    if stats is not None:
+        return stats
+    G = _jackknife_design_matrix(ctx['solution'], ctx['data'], gp)
+    if ctx['factors']:
+        G = whiten_covariance_array(G, ctx['factors'], ctx['solution'].inp.stations, ctx['data'].npts_slice)
+    A, B = [], []
+    for b in ctx['blocks']:
+        g = G[b['slice']]
+        A.append(g.T @ g); B.append(g.T @ ctx['D'][b['slice']])
+    return np.stack(A), np.stack(B)
+
+
+def _copy_diagnostic_input(inputs):
+    """Shallow input copy with an independently owned diagnostic log.
+
+    A legacy input destructor may close its logfile when a trial is freed.
+    Use a separate diagnostic handle so that closing the copy cannot close
+    the production log. Trial messages need not enter the production log.
+    """
+    trial = copy.copy(inputs)
+    if hasattr(inputs, 'logfile'):
+        trial.logfile = io.StringIO()
+    return trial
+
+
+def _reserve_statistics_context(solution, data, cova, active_ctx, wanted, crosscovariance):
+    """Prepare a diagnostic-only receiver superset using existing filtered streams.
+
+    Never mutate the baseline objects. Validate retained observations and later
+    their normal equations against the baseline. Unsupported native layouts are
+    reported as uncomputed substitutions instead of changing the main solution.
+    """
+    import BayesISOLA
+    sup = copy.copy(data); sup.d = _copy_diagnostic_input(data.d)
+    sup.d.stations = [dict(st) for st in data.d.stations]
+    sup.d.logtext = dict(data.d.logtext)
+    sup.logtext = sup.d.logtext
+    # A copied bound method otherwise still writes to the production input.
+    sup.log = sup.d.log
+    proxy = copy.copy(solution); proxy.inp = sup.d
+    proxy.log = sup.d.log
+    flags = getattr(data.d, '_reserve_component_flags', {})
+    for station in sup.d.stations:
+        sid = _native_station_id(station)
+        if sid in wanted:
+            for c in 'ZNE': station['use'+c] = bool(flags[sid][c])
+    sup.d.create_station_index()
+    sup.components = sum(bool(s.get('use'+c)) for s in sup.d.stations for c in 'ZNE')
+    npts = int(data.npts_slice)
+    sup.d_shifts = []
+    for streams in data.data_shifts:
+        if len(streams) != len(sup.d.stations):
+            raise ValueError('Native shifted streams do not include all reserve receivers.')
+        values=[]
+        for station, stream in zip(sup.d.stations, streams):
+            for i,c in enumerate('ZNE'):
+                if station.get('use'+c):
+                    v = np.asarray(stream[i].data[:npts], float) * float(station['weight'+c])
+                    if len(v)!=npts or not np.isfinite(v).all(): raise ValueError('Invalid reserve waveform vector.')
+                    values.append(v)
+        sup.d_shifts.append(np.concatenate(values).reshape(-1,1))
+    sup.noise = [st.copy() for st in data.noise]
+    cov = BayesISOLA.covariance_matrix(sup)
+    if getattr(cova,'factorized_noise',False):
+        cov.covariance_matrix_noise(crosscovariance=bool(crosscovariance),save_non_inverted=False,save_covariance_function=False)
+    ctx = _station_statistics_context(proxy,sup,cov)
+    for i,sid in enumerate(active_ctx['ids']):
+        j = ctx['ids'].index(sid)
+        if not np.allclose(ctx['D'][ctx['blocks'][j]['slice']],active_ctx['D'][active_ctx['blocks'][i]['slice']],rtol=1e-7,atol=1e-10):
+            raise ValueError(f'Reserve preparation changes active observations/whitening: {sid}')
+    return ctx
+
+
+def _scan_informed_networks(solution, data, cova, loo, summary, medoid, medoids,
+                            pool, active_ids, selection_options, gf_ids, config, crosscovariance,
+                            *, hypotheses=None, parent_omitted=(), best_cells=None):
+    """Evaluate bounded informed omissions and substitutions on the final grid.
+
+    Geometry is predicted using the real before-drop selector. Candidate
+    solutions never replace the baseline and no Axitra or acquisition runs here.
+    """
+    from BayesISOLA.MT_comps import a2mt, decompose
+    from BayesISOLA.kagan import kagan_angle_mt
+    if hypotheses is None:
+        hypotheses = informed_sets(loo, summary, config['consensus_values'])
+    rows=[]; networks={}; active_pool=pool.loc[_table_ids(pool).isin(active_ids)]
+    for omitted, reason in hypotheses:
+        omit_network=active_pool.loc[~_table_ids(active_pool).isin(omitted)]
+        replacement, added, error = _replacement_network(pool, active_ids, omitted, selection_options)
+        for kind, network, reserves, why in [('omission',omit_network,(),''),('substitution',replacement,added,error)]:
+            if kind=='substitution' and network is not None and set(_table_ids(network))==set(_table_ids(omit_network)):
+                continue
+            cid=f'C{len(rows)+1:02d}'
+            row=dict(candidate_id=cid,analysis_type=kind,analysis_reason=reason,parent_omitted_stations=','.join(parent_omitted),omitted_stations=','.join(omitted),replacement_stations=','.join(reserves),gf_available=False,solution_computed=False,status=why or 'pending')
+            if network is not None:
+                ids=set(_table_ids(network)); row.update(zip(('n_stations','n_azimuth_sectors','azimuthal_gap_deg'),_network_geometry(network)))
+                row['gf_available']=ids<=gf_ids
+                az=selection_options['azimuth_config']
+                if len(ids)<config['jackknife_min_stations'] or (az['azimuth_selection'] and (len(ids)<az['minimum_stations'] or row['n_azimuth_sectors']<az['azimuth_min_sectors'])):
+                    row['status']='insufficient_network_geometry'
+                elif not row['gf_available']: row['status']='replacement_gf_unavailable'
+                else: networks[cid]=ids
+            rows.append(row)
+    if not networks: return pd.DataFrame(rows,columns=COMBINATION_COLUMNS)
+    active=_station_statistics_context(solution,data,cova)
+    full=solution.centroid; fs=int(full['shift_idx']); base_mt=_moment_tensor_matrix_from_a(full['a'])
+    base_a=np.asarray(full['a']).reshape(-1)
+    wanted=set().union(*networks.values())-active_ids
+    sup=None; reserve_error=''
+    if wanted:
+        try: sup=_reserve_statistics_context(solution,data,cova,active,wanted,crosscovariance)
+        except (AttributeError, TypeError, ValueError, RuntimeError, IndexError, KeyError, OSError, NotImplementedError, np.linalg.LinAlgError) as exc:
+            reserve_error=f'reserve_statistics_unavailable: {exc}'
+    # Baseline evaluation on common retained observations at its own preferred cell.
+    baseA,baseB=_statistics_for_grid(active,full)
+    boundary_context = _grid_boundary_context(solution.g)
+    best={}
+    try:
+        from threadpoolctl import threadpool_limits
+        context=threadpool_limits(limits=1,user_api='blas')
+    except ImportError: context=nullcontext()
+    with context:
+        for gp in solution.grid:
+            if gp.get('err'): continue
+            A,B=_statistics_for_grid(active,gp)
+            sA=sB=None
+            if sup is not None:
+                try:
+                    sA,sB=_statistics_for_grid(sup,gp,cached=False)
+                    ix=[sup['ids'].index(sid) for sid in active['ids']]
+                    if not (np.allclose(A,sA[ix],rtol=1e-7,atol=1e-10) and np.allclose(B,sB[ix],rtol=1e-7,atol=1e-10)):
+                        raise ValueError('Active station normal equations change when reserves are enabled.')
+                except (AttributeError,TypeError,ValueError,RuntimeError,IndexError,KeyError,OSError,NotImplementedError,np.linalg.LinAlgError) as exc:
+                    sup=None; reserve_error=f'reserve_statistics_unavailable: {exc}'
+            for cid,ids in networks.items():
+                needs=bool(ids-active_ids)
+                if needs and sup is None: continue
+                ctx,AA,BB=(sup,sA,sB) if needs else (active,A,B)
+                ii=[i for i,sid in enumerate(ctx['ids']) if sid in ids]
+                a,b,q=AA[ii].sum(axis=0),BB[ii].sum(axis=0),ctx['q'][ii].sum(axis=0)
+                try: solved=_solve_omission_normal_equations(a,b,q,np.zeros_like(a),np.zeros_like(b),np.zeros_like(q))
+                except (ValueError,np.linalg.LinAlgError): continue
+                vr=solved['variance_reduction']
+                if not np.isfinite(vr).any(): continue
+                k=int(np.nanargmax(vr))
+                if cid in best and best[cid]['VR']>=vr[k]: continue
+                coeff=solved['coefficients'][:,k]; common=[i for i,sid in enumerate(active['ids']) if sid in ids]
+                def common_vr(x,y,z,m):
+                    return float((2*m@y-m@x@m)/z) if z>0 else np.nan
+                cm=base_a[:a.shape[0]]
+                cv0=common_vr(baseA[common].sum(axis=0),baseB[common,:,fs].sum(axis=0),active['q'][common,fs].sum(),cm)
+                cv1=common_vr(A[common].sum(axis=0),B[common,:,k].sum(axis=0),active['q'][common,k].sum(),coeff)
+                aa=np.r_[coeff,0.] if solution.deviatoric else coeff
+                try:
+                    mt = _moment_tensor_matrix_from_a(aa)
+                    if not np.isfinite(mt).all() or np.linalg.norm(mt) == 0:
+                        continue
+                    dec = decompose(a2mt(aa.reshape(6,1)))
+                except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+                    continue
+                shift = float(data.shifts[k])
+                if best_cells is not None and not needs and len(active_ids-ids)==2:
+                    best_cells[cid] = dict(gp, a=aa.reshape(6,1), shift_idx=k, shift=shift,
+                                           VR=float(vr[k]), misfit=float(solved['misfit'][k]))
+                best[cid]=dict(solution_computed=True,status='computed_fixed_grid',VR=float(vr[k]),delta_VR_common=cv1-cv0,Mw=dec['Mw'],
+                    **dict(zip(('Mrr','Mtt','Mpp','Mrt','Mrp','Mtp'),tensor_use(mt))),centroid_lat=gp.get('lat',np.nan),centroid_lon=gp.get('lon',np.nan),centroid_depth_km=float(gp['z'])/1000.,centroid_time_shift_s=shift,centroid_time=str(solution.inp.event['t']+shift),
+                    kagan_to_baseline_deg=_mechanism_angle(base_mt,mt,kagan_angle_mt),kagan_to_consensus_deg=_mechanism_angle(medoid,mt,kagan_angle_mt) if medoid is not None else np.nan,
+                    tensor_distance_to_consensus=tensor_distance(medoid,mt) if medoid is not None else np.nan,
+                    tensor_distance_to_baseline=tensor_distance(base_mt,mt),
+                    group_kagan_deg=json.dumps({str(g): (float(v) if np.isfinite(v) else None) for g,m in medoids.items() for v in [_mechanism_angle(m,mt,kagan_angle_mt)]}),condition_number=float(np.sqrt(np.linalg.cond(a))),on_grid_edge=bool(_grid_boundary_flags(solution.g,gp,context=boundary_context)['on_active_spatial_boundary']))
+    for row in rows:
+        cid=row['candidate_id']
+        if cid not in networks: continue
+        if networks[cid]-active_ids and reserve_error: row['status']=reserve_error
+        elif cid in best: row.update(best[cid])
+        else: row['status']='no_valid_fixed_grid_solution'
+    return pd.DataFrame(rows,columns=COMBINATION_COLUMNS)
+
+
+def _collective_jackknife_results(solution,data,cova,loo,pool,active_ids,selection_options,gf_ids,config,crosscovariance):
+    """Assemble baseline and optional conditional diagnostics on the fixed grid.
+
+    One eligible pair is chosen by retained-network VR improvement solely
+    to seed a conditional LOO scan. Neither the pair nor any third omission
+    is adopted as the preferred solution. Conditional tables refer to the
+    reduced parent network; combination rows refer to the original baseline.
+    """
+    from BayesISOLA.kagan import kagan_angle_mt
+    t,p,s,medoid,medoids,_=collective(loo,_moment_tensor_matrix_from_a(solution.centroid['a']),config['consensus_values'],kagan_angle_mt)
+    t=_attach_replacement_predictions(t,pool,active_ids,selection_options,gf_ids)
+    cells = {}
+    combinations = _scan_informed_networks(solution,data,cova,t,s,medoid,medoids,pool,active_ids,selection_options,gf_ids,config,crosscovariance,best_cells=cells)
+    conditional = dict(conditional_station_jackknife=None, conditional_jackknife_pairwise=None,
+                       conditional_jackknife_summary=None)
+    s['conditional_parent_omitted_stations'] = ''
+    s['conditional_status'] = 'no_eligible_pair'
+    # Select one valid pair by actual retained-network improvement, not overall
+    # VR or agreement with an external reference. No automatic network adoption.
+    pairs = combinations.loc[(combinations.analysis_type == 'omission') &
+                             combinations.solution_computed.astype(bool) &
+                             combinations.candidate_id.isin(cells) &
+                             (combinations.delta_VR_common >= FIT_IMPROVEMENT_MIN)]
+    az = selection_options['azimuth_config']
+    minimum = max(config['jackknife_min_stations'], az['minimum_stations'] if az['azimuth_selection'] else 1)
+    pairs = pairs.loc[pairs.n_stations > minimum]
+    has_cache = all(gp.get('_station_normal_indices') is not None and
+                    gp.get('_station_GtG') is not None and gp.get('_station_Gtd') is not None
+                    for gp in solution.grid if not gp.get('err'))
+    if not pairs.empty and not has_cache:
+        s['conditional_status'] = 'cache_unavailable'
+    if not pairs.empty and has_cache:
+        parent = pairs.sort_values(['delta_VR_common','tensor_distance_to_baseline','omitted_stations'],
+                                   ascending=[False,False,True]).iloc[0]
+        omitted = tuple(parent.omitted_stations.split(','))
+        cell = cells[parent.candidate_id]
+        parent_label = ','.join(omitted)
+        ct = compute_station_jackknife(solution,data,cova,jackknife_min_stations=minimum,
+                                       _parent=dict(omitted=omitted,cell=cell))
+        ct,cp,cs,_,_,_ = collective(ct,_moment_tensor_matrix_from_a(cell['a']),config['consensus_values'],kagan_angle_mt)
+        # Keep the full conditional LOO ensemble for interpretation; restrict
+        # proposed third omissions to the same station/sector geometry controls.
+        eligible = set(ct.station_id)
+        if az['azimuth_selection']:
+            sectors = pd.to_numeric(
+                ct.get('loo_n_azimuth_sectors', pd.Series(np.nan, index=ct.index)),
+                errors='coerce',
+            )
+            eligible = set(ct.loc[sectors >= az['azimuth_min_sectors'], 'station_id'])
+        third = [(tuple(sorted((*omitted,*single))), 'conditional_'+reason)
+                 for single,reason in informed_sets(ct,cs,config['consensus_values'],allow_pairs=False)
+                 if single[0] in eligible]
+        # Reconstruct the complete three-station before/after network against
+        # the original selector; combination VR/tensor comparisons remain
+        # relative to the original baseline, not the conditional parent.
+        if third:
+            extra = _scan_informed_networks(solution,data,cova,t,s,medoid,medoids,pool,active_ids,selection_options,gf_ids,config,crosscovariance,
+                                            hypotheses=third,parent_omitted=omitted)
+            extra['candidate_id'] = [f'C{i:02d}' for i in range(len(combinations)+1,len(combinations)+len(extra)+1)]
+            combinations = pd.concat([combinations,extra],ignore_index=True)
+        for df in (ct,cp,cs):
+            df.insert(0,'parent_omitted_stations',parent_label)
+        conditional = dict(conditional_station_jackknife=ct,conditional_jackknife_pairwise=cp,conditional_jackknife_summary=cs)
+        s['conditional_parent_omitted_stations'] = parent_label
+        s['conditional_status'] = 'evaluated'
+    s['n_informed_networks']=len(combinations)
+    s['n_networks_inverted']=int(combinations.solution_computed.sum()) if len(combinations) else 0
+    s['informed_network_status']='evaluated' if len(combinations) else 'no_informed_networks'
+    return dict(station_jackknife=t,jackknife_pairwise=p,jackknife_summary=s,jackknife_combinations=combinations,**conditional)
 
 
 def _clear_station_normal_equation_cache(solution) -> None:
@@ -4792,9 +5537,14 @@ def _write_result_tables(
         paths["solution_unc_diagnostics"] = output_dir / "solution_unc_diagnostics.csv"
         results["uncertainty_diagnostics"].to_csv(paths["solution_unc_diagnostics"], index=False)
 
-    if results.get("station_jackknife") is not None:
-        paths["station_jackknife"] = output_dir / "station_jackknife.csv"
-        results["station_jackknife"].to_csv(paths["station_jackknife"], index=False)
+    for name in ("station_jackknife", "jackknife_pairwise", "jackknife_summary", "jackknife_combinations",
+                 "conditional_station_jackknife", "conditional_jackknife_pairwise", "conditional_jackknife_summary"):
+        if results.get(name) is not None:
+            paths[name] = output_dir / f"{name}.csv"
+            results[name].to_csv(paths[name], index=False)
+        else:
+            # Do not leave a stale optional result from an earlier run in the same directory.
+            (output_dir / f"{name}.csv").unlink(missing_ok=True)
 
     return paths
 
@@ -4905,6 +5655,21 @@ def _native_plot_kwargs(options: Mapping[str, Any], *, use_noise: bool) -> dict[
     return kwargs
 
 
+@contextmanager
+def _native_plot_context():
+    """Keep legacy native figure styling local to the rendering call.
+
+    Several native plotters modify matplotlib.rcParams directly. Restore the
+    caller's settings even if rendering fails. Cartesian map limits are handled
+    by the native plot_map_backend, not by changing Matplotlib class methods.
+    """
+    from matplotlib import rc_context
+
+    with rc_context():
+        yield
+
+
+@_native_plot_context()
 def _render_native_outputs(
     solution,
     output_path: str | Path,
@@ -5176,6 +5941,238 @@ def _adaptive_stage_record(
     return row
 
 
+def _native_station_id(station):
+    return _station_identity({"network": station.get("network"), "station": station.get("code"),
+                              "location": station.get("location")})
+
+
+def _table_ids(table):
+    return pd.Series([_station_identity(r) for r in table.to_dict('records')], index=table.index, dtype=str)
+
+
+def _restrict_native_receivers(inputs, ids):
+    """Keep waveform and receiver order identical when narrowing the GF population."""
+    if len(inputs.stations) != len(inputs.data_raw):
+        raise RuntimeError('Native station/stream ordering is inconsistent.')
+    pairs = [(s, st) for s, st in zip(inputs.stations, inputs.data_raw) if _native_station_id(s) in ids]
+    if not pairs:
+        raise ValueError('No compatible waveform receivers remain.')
+    inputs.stations = [s for s, _ in pairs]
+    inputs.data_raw = [st for _, st in pairs]
+    inputs.data_deltas = sorted({float(st[0].stats.delta) for st in inputs.data_raw})
+    inputs.nr = len(pairs)
+    inputs.create_station_index()
+    inputs.write_stations()
+
+
+def _correct_candidate_streams(inputs, processor):
+    """Use native response correction station by station before final thinning.
+
+    A malformed response must not discard the entire acquired network. The
+    native correction method is retained, including its water-level settings.
+    Successful corrected streams are never response-corrected a second time.
+    """
+    stations, streams = list(inputs.stations), list(inputs.data_raw)
+    if len(stations) != len(streams):
+        raise RuntimeError('Native station/stream ordering is inconsistent.')
+    records, corrected, good = [], [], []
+    old_nr = inputs.nr
+    try:
+        for station, stream in zip(stations, streams):
+            sid = _native_station_id(station)
+            if not any(station.get('use'+c, False) for c in 'ZNE'):
+                records.append(dict(station_id=sid, status='component_excluded', reason='No usable components'))
+                continue
+            try:
+                inputs.stations = [station]
+                inputs.data_raw = [stream.copy()]
+                inputs.nr = 1
+                inputs.data_are_corrected = False
+                processor.correct_data()
+                st = inputs.data_raw[0]
+                if not all(np.isfinite(tr.data).all() for tr in st):
+                    raise ValueError('Non-finite response-corrected samples')
+                corrected.append(st); good.append(station)
+                records.append(dict(station_id=sid, status='prepared', reason=''))
+            except Exception as exc:
+                records.append(dict(station_id=sid, status='response_failed', reason=f'{type(exc).__name__}: {exc}'))
+    finally:
+        inputs.stations = good
+        inputs.data_raw = corrected
+        inputs.nr = len(good)
+        inputs.data_are_corrected = True
+        inputs.data_deltas = sorted({float(st[0].stats.delta) for st in corrected})
+        inputs.create_station_index()
+    return pd.DataFrame(records, columns=['station_id','status','reason'])
+
+
+def _harmonize_native_sampling(inputs, freqmax):
+    """Keep integer-decimation-compatible rates; align unusual mixed rates.
+
+    Alignment occurs only on response-corrected velocities, not raw counts.
+    The lowest eligible native rate is used if the common integer-decimation
+    rate would be too low. Downsampling is preceded by an anti-alias filter.
+    This never decreases the requested inversion band.
+    """
+    rates = [float(st[0].stats.sampling_rate) for st in inputs.data_raw]
+    fractions = [Fraction(r).limit_denominator(100000) for r in rates]
+    denominator = math.lcm(*(v.denominator for v in fractions))
+    common = reduce(math.gcd, (v.numerator * (denominator // v.denominator) for v in fractions))/denominator
+    min_rate = min(rates)
+    if min_rate < 8*float(freqmax)*(1.-1e-9):
+        raise ValueError('A waveform below the native sampling limit survived preflight.')
+    compatible = common >= 8*float(freqmax)*(1.-1e-9) and all(np.isclose(r/common, round(r/common), rtol=1e-7) for r in rates)
+    if not compatible:
+        for i,(rate,stream) in enumerate(zip(rates,inputs.data_raw)):
+            if np.isclose(rate,min_rate,rtol=1e-8): continue
+            st=stream.copy()
+            st.filter('lowpass', freq=0.4*min_rate, corners=4, zerophase=True)
+            st.interpolate(min_rate, method='lanczos', a=20)
+            inputs.data_raw[i]=st
+    inputs.data_deltas=sorted({float(st[0].stats.delta) for st in inputs.data_raw})
+
+
+def _prepare_native_waveforms(data, *, use_noise):
+    """Validate native decimation and prepare observations before expensive GFs.
+
+    Legacy noise preparation uses ``int(signal_decimation / 2)`` because the
+    noise covariance needs samples at twice the inversion rate. An odd signal
+    factor truncates that ratio; a factor of one produces a zero slice step.
+    Temporarily double the corrected stream rate for odd factors so both native
+    integer decimations are exact. Signal windows are then rebuilt from the
+    original corrected streams; only the noise windows use the interpolation.
+    The planned common sampling is retained for adaptive reruns. No bandwidth
+    is created by the interpolation.
+    """
+    inputs=data.d
+    raw=inputs.data_raw
+    prepared=[]
+    adjustments={}
+    common=float(data.max_samprate); working=float(data.samprate)
+    if not np.isfinite([common,working]).all() or working<=0 or common<=0:
+        raise ValueError('Invalid native working sampling before GF generation.')
+    d=common/working
+    if round(d)<1 or not np.isclose(d,round(d),rtol=1e-7):
+        raise ValueError(f'Invalid common-to-working sampling ratio: {d:g}')
+    for station, stream in zip(inputs.stations,raw):
+        rates=[float(tr.stats.sampling_rate) for tr in stream]
+        if not np.allclose(rates,rates[0],rtol=1e-7):
+            raise ValueError(f'Component sampling mismatch: {_native_station_id(station)}')
+        ratio=rates[0]/common
+        if round(ratio)<1 or not np.isclose(ratio,round(ratio),rtol=1e-7):
+            raise ValueError(f'Unsupported signal decimation for {_native_station_id(station)}: {ratio:g}')
+        factor=int(round(ratio))*int(round(d))
+        if use_noise and factor%2:
+            stream=stream.copy()
+            stream.interpolate(2*rates[0], method='lanczos', a=20)
+            adjustments[_native_station_id(station)]=2*rates[0]
+        prepared.append(stream)
+    if len(prepared)!=len(raw): raise RuntimeError('Receiver/stream count mismatch before GF generation.')
+    data.data = []
+    data.noise = []
+    try:
+        inputs.data_raw = prepared
+        data.trim_filter_data(noise_slice=use_noise)
+        if adjustments:
+            # Interpolate only to prepare the twice-working-rate noise windows.
+            # Rebuild the signal windows from the original corrected records so
+            # the interpolation cannot change the observations being inverted.
+            noise = data.noise
+            inputs.data_raw = raw
+            data.data, data.noise = [], []
+            data.trim_filter_data(noise_slice=False)
+            data.noise = noise
+        data.decimate_shift()
+    finally:
+        inputs.data_raw = raw
+    if use_noise:
+        if len(data.noise) != len(raw):
+            raise ValueError('Incomplete noise windows before GF generation; check waveform coverage.')
+        for station, stream in zip(inputs.stations, data.noise):
+            if len(stream) != 3 or any(len(tr.data) < 2*int(data.npts_slice) or not np.isfinite(tr.data).all() or not np.isclose(float(tr.stats.sampling_rate), 2*working, rtol=1e-6) for tr in stream):
+                raise ValueError(f'Incomplete noise window: {_native_station_id(station)}')
+    for streams in data.data_shifts:
+        if len(streams) != len(raw):
+            raise ValueError('Incomplete shifted receiver population.')
+    if not data.d_shifts or not all(np.asarray(dv).size==int(data.components)*int(data.npts_slice) and np.isfinite(dv).all() for dv in data.d_shifts):
+        raise ValueError('Invalid shifted data vectors before GF generation.')
+    data._noise_sampling_adjustments=adjustments
+
+
+def _isolate_waveform_preparation_failures(data, *, use_noise):
+    """Identify individual receivers that cannot use the planned processing grid.
+
+    Used only if the normal batch preflight fails. Native preparation is repeated
+    on independent one-receiver copies without touching files or GF metadata.
+    If no individual failure is found, the original error is propagated rather
+    than arbitrarily dropping a station to hide a network-level defect.
+    """
+    rejected = []
+    for station, stream in zip(data.d.stations, data.d.data_raw):
+        sid = _native_station_id(station)
+        trial = copy.copy(data)
+        trial.d = _copy_diagnostic_input(data.d)
+        trial.d.stations = [dict(station)]
+        trial.d.data_raw = [stream]
+        trial.d.nr = 1
+        trial.d.logtext = dict(data.d.logtext)
+        trial.logtext = trial.d.logtext
+        trial.log = trial.d.log
+        reserve = getattr(data.d, '_reserve_component_flags', {}).get(sid, {})
+        for c, used in reserve.items(): trial.d.stations[0]['use'+c] = used
+        trial.d.create_station_index()
+        trial.components = sum(bool(trial.d.stations[0].get('use'+c)) for c in 'ZNE')
+        try:
+            _prepare_native_waveforms(trial, use_noise=use_noise)
+        except (ValueError, RuntimeError, ArithmeticError, IndexError) as exc:
+            rejected.append(dict(station_id=sid, status='processing_excluded', reason=f'{type(exc).__name__}: {exc}'))
+    return pd.DataFrame(rejected, columns=['station_id','status','reason'])
+
+
+def _validate_axitra_payloads(data):
+    """Check every usable cell has a complete receiver payload before inversion."""
+    counts={}
+    for station in data.d.stations:
+        model=str(station.get('model',''))
+        counts[model]=counts.get(model,0)+1
+    valid=0
+    for i,gp in enumerate(data.grid.grid):
+        if gp.get('err'): continue
+        valid+=1
+        point_id=str(gp.get('id',str(i).zfill(4)))
+        for model,n in counts.items():
+            suffix='-'+model if model else ''
+            path=Path(data.d.green_dir)/f'elemse{point_id}{suffix}.dat'
+            expected=n*6*int(data.npts_elemse)*24  # supplied ELEMSE_RECORD layout
+            if not path.is_file() or path.stat().st_size!=expected:
+                raise RuntimeError(f'Incomplete Axitra payload {path}; expected {expected} bytes.')
+    if not valid: raise RuntimeError('Axitra produced no usable grid points.')
+
+
+def _validate_or_repair_axitra(data, mode, *, multimodel=False, explicit_failure=False):
+    """Require complete payloads; auto mode may repair a failed cache once."""
+    try:
+        if explicit_failure:
+            raise RuntimeError(f"Axitra GF generation/verification failed: {data.d.green_dir}")
+        _validate_axitra_payloads(data)
+    except RuntimeError:
+        if mode != 'auto': raise
+        # Native auto normally repairs stale inputs itself. Explicitly force
+        # one regeneration if verification left a truncated/missing payload.
+        previous=data.use_precalculated_Green
+        try:
+            data.use_precalculated_Green=False
+            if multimodel:
+                _calculate_or_verify_axitra_multimodel(data,False)
+            elif data.calculate_or_verify_Green() is False:
+                raise RuntimeError('Axitra regeneration explicitly failed.')
+            _validate_axitra_payloads(data)
+        finally:
+            data.use_precalculated_Green=previous
+        return False
+    return True
+
+
 def _set_fixed_adaptive_time_window(data, grid, processing_depth_max_km: float | None) -> None:
     """Keep waveform/GF time support invariant across adaptive stages.
 
@@ -5198,6 +6195,69 @@ def _set_fixed_adaptive_time_window(data, grid, processing_depth_max_km: float |
         data.set_Greens_parameters()
     finally:
         grid.depth_max = search_depth_max
+
+
+def _normalize_frequency_settings(freqmin, freqmax, wavelengths, s_velocity):
+    """Validate the requested band and native path-length frequency controls."""
+    fmin, fmax = float(freqmin), float(freqmax)
+    if not np.isfinite([fmin, fmax]).all() or not 0 <= fmin < fmax:
+        raise ValueError("Require finite 0 <= freqmin < freqmax.")
+    for name, value in (("wavelengths", wavelengths), ("s_velocity", s_velocity)):
+        if name == "wavelengths" and value is None:
+            continue
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{name} must be a finite positive number, not a boolean.")
+        try:
+            valid = np.isfinite(float(value)) and float(value) > 0
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        if not valid:
+            suffix = " or None" if name == "wavelengths" else ""
+            raise ValueError(f"{name} must be a finite positive number{suffix}.")
+    return dict(freqmin=fmin, freqmax=fmax,
+                wavelengths=None if wavelengths is None else float(wavelengths),
+                s_velocity=float(s_velocity))
+
+
+def _receiver_frequency_band(station, event_depth_m, settings):
+    """Predict the native station band using hypocentral distance in metres.
+
+    A disabled wavelength cap retains the requested band. A non-positive
+    bandwidth is incompatible; never lower fmin to accommodate a receiver.
+    """
+    distance = math.hypot(float(station['dist']), float(event_depth_m))
+    if not math.isfinite(distance):
+        return settings['freqmin'], np.nan
+    upper = settings['freqmax']
+    if settings['wavelengths'] is not None and distance > 0:
+        upper = min(upper, settings['wavelengths'] * settings['s_velocity'] / distance)
+    return settings['freqmin'], upper
+
+
+def _set_native_frequency_parameters(data, settings, min_depth_m):
+    """Initialize native sampling, grids and GFs with the requested frequency policy.
+
+    The native constructor has no wavelengths argument. Defer its parameter
+    setup and invoke the existing method explicitly, using an unbounded numeric
+    cap internally for None. Native filtering and inversion are unchanged.
+    """
+    expected = {}
+    for station in data.d.stations:
+        sid = _native_station_id(station)
+        low, high = _receiver_frequency_band(station, data.d.event['depth'], settings)
+        if not np.isfinite([low, high]).all() or high <= low:
+            raise ValueError(f"Invalid inversion frequency band for {sid}: {low:g}–{high:g} Hz.")
+        expected[sid] = (low, high)
+    data.fmax = 0.0
+    with np.errstate(divide='ignore'):
+        data.set_parameters(fmax=settings['freqmax'], fmin=settings['freqmin'],
+                            wavelengths=math.inf if settings['wavelengths'] is None else settings['wavelengths'],
+                            min_depth=float(min_depth_m))
+    for station in data.d.stations:
+        sid = _native_station_id(station)
+        actual = [station['fmin'], station['fmax']]
+        if not np.allclose(actual, expected[sid], rtol=1e-10, atol=1e-12):
+            raise RuntimeError(f"Native frequency settings disagree for {sid}: {actual}, expected {expected[sid]}.")
 
 
 def _run_adaptive_axitra_stage(
@@ -5230,6 +6290,8 @@ def _run_adaptive_axitra_stage(
     gf_store_dir: str | Path | None = None,
     gf_table: Any = None,
     gf_xl_km: float | None = None,
+    wavelengths: float | None = 5,
+    s_velocity: float = 3000.0,
 ) -> tuple[Any, Any, Any, Any, bool]:
     """Rerun Axitra on an explicit adaptive grid without reacquiring waveforms.
 
@@ -5241,6 +6303,7 @@ def _run_adaptive_axitra_stage(
     """
     import BayesISOLA
 
+    frequency_settings = _normalize_frequency_settings(freqmin, freqmax, wavelengths, s_velocity)
     event_depth_km = float(inputs.event["depth"]) / 1000.0
     depth_unc_km = max(abs(event_depth_km - float(depth_min_km)),
                        abs(float(depth_max_km) - event_depth_km))
@@ -5270,8 +6333,10 @@ def _run_adaptive_axitra_stage(
         velocity_ot_the_slowest_wave=float(velocity_slowest_m_s),
         fmax=float(freqmax),
         fmin=float(freqmin),
+        s_velocity=frequency_settings["s_velocity"],
         min_depth=float(depth_min_km) * 1000.0,
         correct_data=False,
+        set_parameters=False,
         calculate_or_verify_Green=False,
         trim_filter_data=False,
         decimate_shift=False,
@@ -5281,18 +6346,23 @@ def _run_adaptive_axitra_stage(
         gf_table=gf_table,
         gf_xl_km=gf_xl_km,
     )
+    _set_native_frequency_parameters(data, frequency_settings, float(depth_min_km) * 1000.0)
     _set_fixed_adaptive_time_window(data, grid, processing_depth_max_km)
+    _prepare_native_waveforms(data, use_noise=use_noise)
 
+    gf_ok = None
     if normalized_gf_options["grid"] is None:
         before_green = _axitra_green_state(data)
-        data.calculate_or_verify_Green()
+        gf_ok = data.calculate_or_verify_Green()
         after_green = _axitra_green_state(data)
         reused = bool(use_precalculated_Green is not False and before_green and before_green == after_green)
     else:
         reused = _calculate_or_verify_axitra_multimodel(data, use_precalculated_Green)
 
-    data.trim_filter_data(noise_slice=use_noise)
-    data.decimate_shift()
+    if not _validate_or_repair_axitra(data, use_precalculated_Green,
+                                        multimodel=normalized_gf_options["grid"] is not None,
+                                        explicit_failure=gf_ok is False):
+        reused = False
 
     # Retain small station-wise normal equations while G is already in memory
     # when the exact fixed-grid jackknife has been requested.
@@ -5313,6 +6383,52 @@ def _run_adaptive_axitra_stage(
         VR_of_components=True,
     )
     return grid, data, cova, solution, reused
+
+
+def _apply_cached_mouse_flags(inputs, loaded_stations: pd.DataFrame) -> None:
+    """Apply pre-selection native MouseTrap flags after BayesISOLA loads data.
+
+    The loaded station table is authoritative: only surviving channel families
+    are mapped using NET_STA_LOC_XX identifiers. Unevaluated records retain
+    their pre-existing component flags and are explicitly logged.
+    """
+    messages = []
+    for row in loaded_stations.to_dict("records"):
+        location = _normalize_location(row.get("location"))
+        key = "_".join((str(row["network"]), str(row["station"]), location, str(row["channel_prefix"])[:2]))
+        station = inputs.stations_index.get(key)
+        if station is None:
+            raise KeyError(f"Cannot apply cached MouseTrap flags to missing BayesISOLA station {key}")
+        status = str(row.get("qc_mouse_status", "not_evaluated"))
+        if status == "evaluated":
+            for component in "ZNE":
+                field = f"qc_mouse_use{component}"
+                if field not in row or pd.isna(row[field]):
+                    raise ValueError(f"Cached MouseTrap flag {field} missing for {key}")
+                station["use" + component] = bool(_as_bool(row[field])) and bool(station["use" + component])
+        else:
+            messages.append(f"  {key}: upstream MouseTrap {status}; retained original component flags")
+        if row.get("qc_mouse_log") and isinstance(row["qc_mouse_log"], str):
+            messages.append(row["qc_mouse_log"].rstrip())
+    summary = "\n".join(messages)
+    inputs.logtext["mouse"] = summary
+    inputs.log("\nMouse detection (cached upstream):\n" + summary)
+
+
+def _resolve_mouse_policy(detect_mouse: bool, qc_config: Mapping[str, Any], mouse_s: float) -> tuple[bool, float]:
+    """Resolve native MouseTrap placement and minimum pre-origin acquisition.
+
+    The top-level switch controls *whether* MouseTrap runs. Enabled raw waveform
+    QC may move it upstream through its own ``detect_mouse`` key; otherwise the
+    original downstream detector is retained. Both modes request the same
+    configurable minimum pre-event support, independent of noise covariance.
+    """
+    mouse_s = float(mouse_s)
+    if not np.isfinite(mouse_s) or mouse_s < 0:
+        raise ValueError("mouse_s must be a finite number of seconds >= 0.")
+    enabled = bool(detect_mouse)
+    upstream = enabled and bool(qc_config["enabled"]) and bool(qc_config["detect_mouse"])
+    return upstream, mouse_s if enabled else 0.0
 
 
 def run_auto_cmt(
@@ -5357,14 +6473,19 @@ def run_auto_cmt(
     add_rupture_length: bool = True,
     rupture_velocity_m_s: float = 1000.0,
     adaptive_grid_search: bool | Mapping[str, Any] | None = None,
-    drop_stations: Sequence[str] | str | None = None,
+    drop_stations: Sequence[str] | str | Mapping[str, Any] | None = None,
     azimuth_control: bool | Mapping[str, Any] | None = None,
+    waveform_qc: Mapping[str, Any] | bool | None = None,
+    channel_fallback: bool = False,
+    azimuth_selection_after_qc: bool = False,
     station_jackknife: bool | Mapping[str, Any] | None = None,
     velocity_slowest_m_s: float = 1000.0,
     noise_factor: float = 4.0,
     edge_margin_s: float = 1.0,
     freqmin: float = 0.02,
     freqmax: float = 0.05,
+    wavelengths: float | None = 5,
+    s_velocity: float = 3000.0,
     threads: int = 2,
     progress: bool = True,
     invert_displacement: bool = False,
@@ -5378,6 +6499,7 @@ def run_auto_cmt(
     crosscovariance: bool = False,
     deviatoric: bool = False,
     detect_mouse: bool = True,
+    mouse_s: float = 70.0,
     n_uncertainty: int | None = None,
     uncertainty_scale: str | float = "fixed",
     uncertainty_scale_floor: float = 1.0,
@@ -5522,10 +6644,39 @@ def run_auto_cmt(
     unweighted ordinary least-squares branch. ``velocity_slowest_m_s`` is passed
     to ``process_data`` so acquisition and BayesISOLA use the same timing bound.
 
+    Frequency band
+    --------------
+    ``freqmin`` and ``freqmax`` (Hz) specify the requested inversion band.
+    ``wavelengths=5`` retains the native distance-dependent upper limit:
+    min(freqmax, wavelengths * s_velocity / hypocentral_distance_m).
+    Use a positive finite number to relax or tighten this cap, or ``None``
+    to use the full requested band at every eligible receiver. The lower
+    limit is never reduced. ``s_velocity=3000.0`` is the characteristic
+    S-wave velocity in m/s for this heuristic only; it is not the crustal
+    model Vs, rupture_velocity_m_s, or velocity_slowest_m_s.
+    With the cap disabled, changing s_velocity does not change the band.
+    Stations with an empty effective band are excluded before final sector
+    selection and GF generation, including from the reserve pool. Sampling
+    eligibility still uses the requested freqmax. Effective bands are recorded
+    in station_selection.csv (predicted for receivers without GFs), and the
+    requested settings are returned in run['frequency_settings']. The same
+    controls apply to the initial and every adaptive inversion; native filters
+    use the resulting station-specific limits for observations and synthetics.
+
     Station controls and robustness
     -------------------------------
-    ``drop_stations`` is an explicit manual station exclusion list applied before
-    any azimuthal thinning. ``azimuth_control=None``/``False`` leaves all retained
+    ``drop_stations=None`` retains all stations. A string or sequence of station
+    IDs preserves the historical exclusion before azimuth selection. For staged
+    control use ``drop_stations={"before": ("NZ.AAA.10",), "after": None}``.
+    ``before`` exclusions are applied before waveform acquisition and sector
+    ranking, allowing replacement by other stations in the same sector.
+    ``after`` exclusions remove the stations already selected by the sector
+    cap, without replacement; the final minimum station/sector constraints
+    still apply. Empty stages may be omitted or ``None``. The audit records
+    ``manual_drop`` versus ``manual_drop_after``; a legacy list has the same
+    behaviour as the equivalent ``before`` mapping.
+
+    ``azimuth_control=None``/``False`` leaves all retained
     stations untouched, ``True`` uses eight 45-degree GISOLA-style sectors with
     three occupied sectors and at most two stations per sector, and a mapping can
     override those defaults. Within each sector BayesISOLA honors
@@ -5546,12 +6697,32 @@ def run_auto_cmt(
     such as ``HN``/``BN`` above are automatically added to the FDSN metadata query.
 
     ``station_jackknife=True`` evaluates every active station omission on the final
-    converged full-solution grid. A mapping currently exposes only
-    ``jackknife_min_stations`` (default 4). The jackknife reuses existing Green
-    functions and station-block normal equations; it never triggers an adaptive
-    expansion/refinement, even when a leave-one-out mode lies on the grid boundary.
-    Cached station-wise normal equations make this final-grid robustness scan
-    inexpensive and avoid any second Green-function read/filter pass.
+    converged full-solution grid. The mapping accepts ``jackknife_min_stations``
+    (default 4), ``consensus_values`` (partial overrides of the five consensus
+    thresholds), and ``reserve_station_gf`` (default False, Axitra only).
+    Consensus uses only active-network single omissions. Informed candidates
+    include residual outliers, mechanism disagreement and improvement of at
+    least 0.25 percentage points in retained-network VR. Up to four single and
+    six pair hypotheses are evaluated; where a valid pair improves common VR,
+    one conditional LOO scan on that reduced network can propose a third
+    omission. The eligible omission pair with the greatest common-network VR
+    improvement of at least 0.25 percentage points seeds the conditional scan,
+    provided one further omission meets the minimum station count. This is a
+    screening rule, not evidence of a statistically significant improvement.
+    Conditional tables use the pair as their reference; combinations use the
+    original baseline. Comparisons use the same retained receivers and
+    processing, but each solution's preferred time shift, so the absolute-time
+    waveform samples and their energy normalizations can differ.
+    Substitution and omission remain separate diagnostic alternatives. No
+    network is automatically adopted and the original consensus is unchanged.
+    Omission scans reuse station-block normal equations; reserve substitutions
+    may read/filter existing reserve Green functions. No diagnostic triggers
+    new GF generation or adaptive expansion/refinement, even at a grid boundary.
+    Observation-energy fractions describe whitened data energy at the preferred
+    shift, not independent source information. The effective station count is
+    the inverse sum of squared energy fractions. The optional conditional tables
+    are written separately from the original LOO tables; the raw component-fit
+    statistic is unavailable for the conditional parent and reported as NaN.
 
     Outputs and uncertainty
     -----------------------
@@ -5609,6 +6780,33 @@ def run_auto_cmt(
     ``gf_table`` (experimental, off by default) interpolates Green's functions
     from a (depth, distance) table instead, see :mod:`BayesISOLA.gf_table`.
 
+    Waveform QC and MouseTrap
+    -------------------------
+    ``waveform_qc`` controls non-mutating raw-count clipping (USGS ClipNet),
+    gap and flatline checks. ``ClipNet_extrapolation=False`` skips neural-network
+    inference outside the original magnitude/distance bounds, recording the
+    out-of-domain state rather than declaring the recording unclipped. SNR is a
+    diagnostic/ranking aid only, not an automatic veto. The optional
+    ``channel_fallback`` evaluates alternate families when the preferred one
+    fails hard QC. ``azimuth_selection_after_qc`` ranks usable families after QC.
+
+    Top-level ``detect_mouse=True`` retains the original native MouseTrap;
+    False disables it entirely. When ``waveform_qc`` is enabled, its own
+    ``detect_mouse=True`` (default) moves that same detector *upstream* of
+    channel fallback and azimuthal selection. Set the QC key False for the
+    historical downstream detection stage instead, without disabling MouseTrap.
+    Upstream component flags are cached with the raw records and applied once
+    after loading, without refitting. An unevaluated early fit is explicitly
+    recorded rather than treated as a clean recording. The same detector and
+    thresholds are used in either mode; this is not a second MouseTrap.
+
+    ``mouse_s=70.0`` requests at least that much pre-origin waveform whenever
+    native MouseTrap is enabled, regardless of mode. It is a configurable
+    acquisition minimum: the covariance window may be substantially longer.
+    Shortening it also relaxes the upstream coverage guard and may make early
+    MouseTrap fits less reliable. The original downstream fit figures remain
+    available only in the downstream mode.
+
     Returns
     -------
     dict
@@ -5633,13 +6831,15 @@ def run_auto_cmt(
     if plot_preset not in PLOT_PRESETS:
         raise ValueError(f"plot_preset must be one of {tuple(PLOT_PRESETS)}.")
     _normalize_channel_priority(channel_priority, channels)
+    qc_config = normalize_waveform_qc(waveform_qc)
+    before_drops, after_drops = _split_station_drops(drop_stations)
+    mouse_upstream, minimum_pre_event_s = _resolve_mouse_policy(detect_mouse, qc_config, mouse_s)
     for option_name, option_value in (("html_output", html_output), ("write_report", write_report)):
         if not isinstance(option_value, (bool, np.bool_)):
             raise TypeError(f"{option_name} must be True or False.")
     html_output = bool(html_output)
     write_report = bool(write_report)
-    if float(freqmin) < 0 or float(freqmax) <= float(freqmin):
-        raise ValueError("Require 0 <= freqmin < freqmax.")
+    frequency_settings = _normalize_frequency_settings(freqmin, freqmax, wavelengths, s_velocity)
     if waveform_source == "local" and station_df is None:
         raise ValueError("waveform_source='local' requires station_df from get_mseed_stationxml or an equivalent local-file table.")
     if use_precalculated_Green not in {False, True, "auto"}:
@@ -5651,6 +6851,8 @@ def run_auto_cmt(
     adaptive_config = _normalize_adaptive_grid_search(adaptive_grid_search)
     azimuth_config = _normalize_azimuth_control(azimuth_control)
     jackknife_config = _normalize_station_jackknife(station_jackknife)
+    if jackknife_config["reserve_station_gf"] and gf_source != "axitra":
+        raise NotImplementedError("reserve_station_gf currently supports the Axitra backend only.")
     adaptive_grid = bool(adaptive_config["adaptive_grid"])
     adaptive_expand_xy_steps = int(adaptive_config["adaptive_expand_xy_steps"])
     adaptive_expand_z_steps = int(adaptive_config["adaptive_expand_z_steps"])
@@ -5714,7 +6916,6 @@ def run_auto_cmt(
     )
     inputs.set_source_time_function(str(source_time_function))
 
-    minimum_pre_event_s = 20.0 if detect_mouse else 0.0
     acquisition_window = None
     if waveform_source == "fdsn":
         event_df, stations, download_log, acquisition_window = get_mseed_stationxml(
@@ -5724,7 +6925,10 @@ def run_auto_cmt(
             max_radius_km=resolved_max_radius_km,
             radius_scale_factor=radius_scale_factor, ground_level=ground_level,
             channels=channels, channel_priority=channel_priority,
-            taup_model=taup_model, min_depth_km=min_depth_km,
+            taup_model=taup_model, waveform_qc=qc_config,
+            channel_fallback=channel_fallback, drop_stations=before_drops,
+            mouse_upstream=mouse_upstream, mouse_s=mouse_s, freqmin=freqmin, freqmax=freqmax,
+            min_depth_km=min_depth_km,
             min_depth_multiplier=min_depth_multiplier,
             max_depth_multiplier=max_depth_multiplier,
             grid_min_depth_km=acquisition_grid_min_depth_km,
@@ -5741,6 +6945,16 @@ def run_auto_cmt(
     else:
         stations = _coerce_station_df(station_df)
         download_log = pd.DataFrame()
+        # Local records require the same sampling checks as FDSN records.
+        if qc_config is not None:
+            stations, download_log = _qc_local_station_candidates(
+                stations, qc_config=qc_config, channel_fallback=bool(channel_fallback),
+                channel_priority=channel_priority, channels=channels,
+                magnitude=float(magnitude), event_lat=float(event_lat), event_lon=float(event_lon),
+                event_depth_km=float(event_depth_km), origin_time=origin_time,
+                taup_model=taup_model, freqmin=freqmin, freqmax=freqmax,
+                mouse_upstream=mouse_upstream, mouse_s=mouse_s,
+            )
         event_df = pd.DataFrame([{
             "event_id": str(event_id), "origin_time": str(origin_time),
             "event_lon": float(event_lon), "event_lat": float(event_lat),
@@ -5751,18 +6965,20 @@ def run_auto_cmt(
             "ground_level": bool(ground_level),
         }])
 
-    stations, station_selection = _apply_station_controls(
-        stations,
-        drop_stations=drop_stations,
-        azimuth_config=azimuth_config,
-        channel_priority=channel_priority,
-        channels=channels,
-        magnitude=float(magnitude),
-        event_lat=float(event_lat),
-        event_lon=float(event_lon),
+    selection_options = dict(
+        drop_stations=before_drops, after_drop_stations=after_drops,
+        azimuth_config=azimuth_config, channel_priority=channel_priority, channels=channels,
+        magnitude=float(magnitude), event_lat=float(event_lat), event_lon=float(event_lon),
+        waveform_qc=qc_config, azimuth_selection_after_qc=bool(azimuth_selection_after_qc),
     )
+    _, station_selection = _apply_station_controls(stations, **selection_options)
     station_selection_path = metadata_path / "station_selection.csv"
     station_selection.to_csv(station_selection_path, index=False)
+    # Preflight all QC-approved candidates, including late-dropped receivers so
+    # the second selection preserves the exact no-refill semantics of after.
+    # Early manual drops do not enter the candidate pool.
+    initial_audit = station_selection.copy()
+    stations = station_selection.loc[station_selection.selection_status.ne('manual_drop')].copy()
 
     crust_profile = None
     crust_layers = None
@@ -5856,38 +7072,16 @@ def run_auto_cmt(
         inputs, stations, t_before=waveform_window["t_before_s"],
         t_after=waveform_window["t_after_s"],
     )
-    _validate_selected_azimuth_geometry(loaded_stations, azimuth_config)
-    write_network_file(loaded_stations, network_path)
-    loaded_stations.to_csv(metadata_path / "stations_loaded.csv", index=False)
     load_log.to_csv(metadata_path / "load_log.csv", index=False)
-    pd.DataFrame([waveform_window]).to_csv(
-        metadata_path / "waveform_window_required.csv", index=False
-    )
-
-    if gf_source == "axitra":
-        _prune_inactive_bayesisola_models(inputs)
-        if axitra_model_manifest is not None:
-            active_ids = set(loaded_stations.get("station_id", pd.Series(dtype=str)).astype(str))
-            if active_ids:
-                axitra_model_manifest["active"] = axitra_model_manifest["station_id"].astype(str).isin(active_ids)
-            else:
-                active_keys = {
-                    (str(row["network"]), str(row["station"]), _normalize_location(row.get("location")))
-                    for row in loaded_stations.to_dict("records")
-                }
-                axitra_model_manifest["active"] = [
-                    (str(row["network"]), str(row["station"]), _normalize_location(row.get("location"))) in active_keys
-                    for row in axitra_model_manifest.to_dict("records")
-                ]
-            axitra_model_manifest.to_csv(axitra_model_manifest_path, index=False)
+    pd.DataFrame([waveform_window]).to_csv(metadata_path / "waveform_window_required.csv", index=False)
 
     custom_figures: list[Path] = []
     # Figures not needed for the solution are rendered after it is published (see end)
     deferred_figures: list[Callable[[], Path]] = []
     if plot and plot_preset != "none":
         deferred_figures.append(
-            lambda stations=loaded_stations: plot_waveform_section(
-                stations, origin_time,
+            lambda: plot_waveform_section(
+                loaded_stations, origin_time,
                 figure_path / "waveform_record_section_unfiltered.png", show=False,
             )
         )
@@ -5896,40 +7090,170 @@ def run_auto_cmt(
     # workflow summary preset. Generate them whenever either consumer needs them.
     mouse_figures = (
         output_path / "mouse"
-        if detect_mouse and (html_output or (plot and plot_preset == "full"))
+        if detect_mouse and not mouse_upstream and (html_output or (plot and plot_preset == "full"))
         else False
     )
     if detect_mouse:
-        # fit now, draw the figures after the solution is published
-        inputs.detect_mouse(figures=False)
-        if mouse_figures:
-            deferred_figures.append(
-                lambda: inputs.detect_mouse(figures=mouse_figures, update=False)
-            )
+        if mouse_upstream:
+            # The same *native* MouseTrap has already run on raw response-attached
+            # candidates, before channel fallback and azimuthal selection. Apply
+            # its cached component decisions, never recompute the Mouse fit.
+            _apply_cached_mouse_flags(inputs, loaded_stations)
+        else:
+            inputs.detect_mouse(figures=False)
+            if mouse_figures:
+                deferred_figures.append(
+                    lambda: inputs.detect_mouse(figures=mouse_figures, update=False)
+                )
 
-    use_noise = covariance == "noise"
-    data = BayesISOLA.process_data(
+    # Native response correction is carried out before final sector selection.
+    # This permits deterministic refill after an individual response/load failure.
+    processor = BayesISOLA.process_data(
         inputs, grid, threads=int(threads), progress=bool(progress),
-        invert_displacement=bool(invert_displacement),
-        use_precalculated_Green=use_precalculated_Green,
-        velocity_ot_the_slowest_wave=float(velocity_slowest_m_s),
-        fmax=float(freqmax), fmin=float(freqmin),
-        min_depth=depth_spec["grid_min_depth_km"] * 1000.0,
-        calculate_or_verify_Green=False,
+        correct_data=False, set_parameters=False, calculate_or_verify_Green=False,
         trim_filter_data=False, decimate_shift=False,
-        gf_fmax_factor=gf_fmax_factor,
-        gf_bundle_depths=gf_bundle_depths,
-        gf_store_dir=gf_store_dir,
-        gf_table=gf_table,
-        gf_xl_km=gf_xl_km,
     )
-    if adaptive_grid:
-        _set_fixed_adaptive_time_window(data, grid, acquisition_grid_max_depth_km)
+    response_log = _correct_candidate_streams(inputs, processor)
+    del processor
+    if response_log.empty:
+        raise ValueError("No waveform candidates survived native preparation.")
+    load_log = pd.concat([load_log, response_log], ignore_index=True)
+    load_log.to_csv(metadata_path / "load_log.csv", index=False)
+    prepared_ids = set(response_log.loc[response_log.status.eq('prepared'), 'station_id'])
+    candidate_pool = loaded_stations.loc[_table_ids(loaded_stations).isin(prepared_ids)].copy()
+    if candidate_pool.empty:
+        raise ValueError("No waveform candidates passed native response preparation; inspect load_log.csv.")
+    # Keep the response-corrected candidate pool until the final preflight succeeds.
+    # A failed processing receiver can be removed and the original sector ranking
+    # repeated without reacquiring data or calculating any Green's functions.
+    native_candidates = [(dict(st), stream) for st, stream in zip(inputs.stations, inputs.data_raw)]
+    # Frequency eligibility uses the native receiver distance and seed depth,
+    # exactly as set_frequencies does. Reject empty bands before sector refill.
+    frequency_bands = {_native_station_id(st): _receiver_frequency_band(
+        st, inputs.event['depth'], frequency_settings) for st, _ in native_candidates}
+    frequency_rejected = {sid for sid, (low, high) in frequency_bands.items()
+                          if not np.isfinite([low, high]).all() or high <= low}
+    if frequency_rejected:
+        frequency_log = pd.DataFrame([
+            dict(station_id=sid, status='frequency_excluded',
+                 reason=f'Invalid effective band: {frequency_bands[sid][0]:g}–{frequency_bands[sid][1]:g} Hz')
+            for sid in sorted(frequency_rejected)])
+        load_log = pd.concat([load_log, frequency_log], ignore_index=True)
+        load_log.to_csv(metadata_path / 'load_log.csv', index=False)
+        for row in frequency_log.itertuples(index=False):
+            inputs.log(f'Pre-GF frequency exclusion: {row.station_id}: {row.reason}')
+        candidate_pool = candidate_pool.loc[~_table_ids(candidate_pool).isin(frequency_rejected)].copy()
+        native_candidates = [(st, stream) for st, stream in native_candidates
+                             if _native_station_id(st) not in frequency_rejected]
+        # Preserve the rejection audit even if no viable sector network remains.
+        mask = initial_audit.station_id.isin(frequency_rejected)
+        initial_audit.loc[mask, 'selection_status'] = 'frequency_excluded'
+        initial_audit.loc[mask, 'selection_reason'] = initial_audit.loc[mask, 'station_id'].map(
+            frequency_log.set_index('station_id')['reason'])
+        initial_audit.loc[mask, 'reserve_eligible'] = False
+        initial_audit.to_csv(station_selection_path, index=False)
+        if candidate_pool.empty:
+            raise ValueError('No stations have a valid effective frequency band; inspect load_log.csv.')
+    native_models = dict(getattr(inputs,"models",{}))
+    component_counts = {_native_station_id(st): sum(bool(st.get('use'+c)) for c in 'ZNE') for st, _ in native_candidates}
+    candidate_pool['qc_mouse_components'] = _table_ids(candidate_pool).map(component_counts)
+    while True:
+        inputs.stations = [dict(st) for st, _ in native_candidates]
+        inputs.data_raw = [stream for _, stream in native_candidates]
+        inputs.models = dict(native_models)
+        # Reapply exactly the same selector; rejected waveforms cannot be reserves.
+        loaded_stations, final_audit = _apply_station_controls(candidate_pool, **selection_options)
+        missing_audit = initial_audit.loc[~initial_audit.station_id.isin(final_audit.station_id)].copy()
+        failures = load_log.drop_duplicates('station_id', keep='last').set_index('station_id')
+        not_manual = ~missing_audit.selection_status.isin(['manual_drop', 'frequency_excluded'])
+        missing_audit.loc[not_manual, 'selection_status'] = 'preparation_excluded'
+        missing_audit.loc[not_manual, 'selection_reason'] = missing_audit.loc[not_manual,'station_id'].map(failures['reason']).fillna('not_loaded')
+        missing_audit['reserve_eligible'] = False
+        station_selection = pd.concat([final_audit, missing_audit], ignore_index=True, sort=False)
+        station_selection['waveform_load_status'] = station_selection.station_id.map(failures['status']).fillna('not_loaded')
+        station_selection['requested_fmin_hz'] = frequency_settings['freqmin']
+        station_selection['requested_fmax_hz'] = frequency_settings['freqmax']
+        station_selection['wavelengths'] = frequency_settings['wavelengths']
+        station_selection['s_velocity_m_s'] = frequency_settings['s_velocity']
+        station_selection['effective_fmin_hz'] = station_selection.station_id.map(
+            {sid: band[0] for sid, band in frequency_bands.items()})
+        station_selection['effective_fmax_hz'] = station_selection.station_id.map(
+            {sid: band[1] for sid, band in frequency_bands.items()})
+        active_ids = set(_table_ids(loaded_stations))
+        reserve_ids = set(final_audit.loc[final_audit.reserve_eligible,'station_id'])
+        gf_ids = active_ids | (reserve_ids if jackknife_config['reserve_station_gf'] else set())
+        _restrict_native_receivers(inputs, gf_ids)
+        # Preserve reserve component flags for informed substitution diagnostics.
+        # Zero use flags leave their GF receiver order intact but exclude all their
+        # observations from the baseline objective, covariance and conventional LOO.
+        reserve_flags = {}
+        for station in inputs.stations:
+            sid = _native_station_id(station)
+            if sid not in active_ids:
+                reserve_flags[sid] = {key: bool(station['use'+key]) for key in 'ZNE'}
+                for key in 'ZNE': station['use'+key] = False
+        inputs._reserve_component_flags = reserve_flags
+        _harmonize_native_sampling(inputs, freqmax)
+        _validate_selected_azimuth_geometry(loaded_stations, azimuth_config)
+        write_network_file(loaded_stations, network_path)
+        loaded_stations = loaded_stations.assign(active_in_inversion=True)
+        loaded_stations.to_csv(metadata_path / "stations_loaded.csv", index=False)
+        station_selection['active_in_inversion'] = station_selection.station_id.isin(active_ids)
+        station_selection['gf_requested'] = station_selection.station_id.isin(gf_ids)
+        station_selection['gf_available'] = False
+        station_selection['gf_coverage_fraction'] = 0.
+        station_selection.to_csv(station_selection_path, index=False)
+        if gf_source == 'axitra':
+            _prune_inactive_bayesisola_models(inputs)
+            if axitra_model_manifest is not None:
+                axitra_model_manifest['active'] = axitra_model_manifest.station_id.astype(str).isin(active_ids)
+                axitra_model_manifest['gf_requested'] = axitra_model_manifest.station_id.astype(str).isin(gf_ids)
+                axitra_model_manifest.to_csv(axitra_model_manifest_path,index=False)
+        use_noise = covariance == "noise"
+        data = BayesISOLA.process_data(
+            inputs, grid, threads=int(threads), progress=bool(progress),
+            invert_displacement=bool(invert_displacement),
+            use_precalculated_Green=use_precalculated_Green,
+            velocity_ot_the_slowest_wave=float(velocity_slowest_m_s),
+            fmax=float(freqmax), fmin=float(freqmin),
+            s_velocity=frequency_settings["s_velocity"],
+            min_depth=depth_spec["grid_min_depth_km"] * 1000.0,
+            correct_data=False,
+            set_parameters=False,
+            calculate_or_verify_Green=False,
+            trim_filter_data=False, decimate_shift=False,
+            gf_fmax_factor=gf_fmax_factor,
+            gf_bundle_depths=gf_bundle_depths,
+            gf_store_dir=gf_store_dir,
+            gf_table=gf_table,
+            gf_xl_km=gf_xl_km,
+        )
+        _set_native_frequency_parameters(data, frequency_settings, depth_spec["grid_min_depth_km"] * 1000.0)
+        if adaptive_grid:
+            _set_fixed_adaptive_time_window(data, grid, acquisition_grid_max_depth_km)
+        try:
+            _prepare_native_waveforms(data, use_noise=use_noise)
+        except (ValueError, RuntimeError, ArithmeticError, IndexError) as exc:
+            rejected = _isolate_waveform_preparation_failures(data, use_noise=use_noise)
+            if rejected.empty:
+                raise RuntimeError(f'Network sampling/processing preflight failed: {exc}') from exc
+            load_log = pd.concat([load_log, rejected], ignore_index=True)
+            load_log.to_csv(metadata_path / "load_log.csv", index=False)
+            candidate_pool = candidate_pool.loc[~_table_ids(candidate_pool).isin(rejected.station_id)].copy()
+            for row in rejected.itertuples(index=False):
+                inputs.log(f'Pre-GF waveform exclusion: {row.station_id}: {row.reason}')
+            if candidate_pool.empty:
+                raise ValueError('No compatible stations remain; inspect load_log.csv.') from exc
+            continue
+        break
+    if int(data.components) != sum(bool(st.get('use'+c)) for st in inputs.stations for c in 'ZNE'):
+        raise RuntimeError("Native baseline component count includes inactive receivers or is inconsistent.")
 
+    gf_ok = None
     if gf_source == "axitra":
         if normalized_gf_options["grid"] is None:
             before_green = _axitra_green_state(data)
-            data.calculate_or_verify_Green()
+            gf_ok = data.calculate_or_verify_Green()
             after_green = _axitra_green_state(data)
             reused = bool(use_precalculated_Green is not False and before_green and before_green == after_green)
             model_name = Path(case_crust_file).name if crust_file is not None else "event_profile"
@@ -5954,8 +7278,11 @@ def run_auto_cmt(
             use_precalculated_Green=use_precalculated_Green,
         )
 
-    data.trim_filter_data(noise_slice=use_noise)
-    data.decimate_shift()
+    if gf_source == "axitra":
+        if not _validate_or_repair_axitra(data, use_precalculated_Green,
+                                           multimodel=normalized_gf_options["grid"] is not None,
+                                           explicit_failure=gf_ok is False):
+            gf_info["reused"] = False
 
     if plot and plot_preset != "none":
         deferred_figures.append(
@@ -6069,6 +7396,8 @@ def run_auto_cmt(
                     velocity_slowest_m_s=float(velocity_slowest_m_s),
                     freqmin=float(freqmin),
                     freqmax=float(freqmax),
+                    wavelengths=frequency_settings["wavelengths"],
+                    s_velocity=frequency_settings["s_velocity"],
                     threads=int(threads),
                     progress=bool(progress),
                     invert_displacement=bool(invert_displacement),
@@ -6136,6 +7465,8 @@ def run_auto_cmt(
                 velocity_slowest_m_s=float(velocity_slowest_m_s),
                 freqmin=float(freqmin),
                 freqmax=float(freqmax),
+                wavelengths=frequency_settings["wavelengths"],
+                s_velocity=frequency_settings["s_velocity"],
                 threads=int(threads),
                 progress=bool(progress),
                 invert_displacement=bool(invert_displacement),
@@ -6175,6 +7506,38 @@ def run_auto_cmt(
     gf_info["adaptive_expand_on_posterior_boundary"] = bool(adaptive_expand_on_posterior_boundary)
     gf_info["adaptive_grid_search"] = dict(adaptive_config)
 
+    final_active = {_native_station_id(st) for st in solution.inp.stations if any(st.get('use'+c) for c in 'ZNE')}
+    if final_active != active_ids:
+        # Native processing may remove components, but cannot silently replace a
+        # station after the final selection. Record the actual network.
+        lost = active_ids - final_active
+        candidate_pool = candidate_pool.loc[~_table_ids(candidate_pool).isin(lost)].copy()
+        mask = station_selection.station_id.isin(lost)
+        station_selection.loc[mask, 'selection_status'] = 'native_excluded'
+        station_selection.loc[mask, 'selection_reason'] = 'Native inversion disabled all station components.'
+        station_selection.loc[mask, 'reserve_eligible'] = False
+        active_ids = final_active
+        loaded_stations = loaded_stations.loc[_table_ids(loaded_stations).isin(active_ids)].copy()
+        _validate_selected_azimuth_geometry(loaded_stations, azimuth_config)
+        station_selection['active_in_inversion'] = station_selection.station_id.isin(active_ids)
+    loaded_stations = loaded_stations.assign(active_in_inversion=True)
+    loaded_stations.to_csv(metadata_path / 'stations_loaded.csv', index=False)
+    station_selection['gf_available'] = station_selection.station_id.isin(gf_ids)
+    station_selection['usable_components'] = station_selection.station_id.map(component_counts)
+    actual_components = {_native_station_id(st): sum(bool(st.get('use'+c)) for c in 'ZNE') for st in inputs.stations if _native_station_id(st) in active_ids}
+    station_selection.loc[station_selection.active_in_inversion, 'usable_components'] = station_selection.loc[station_selection.active_in_inversion, 'station_id'].map(actual_components)
+    station_selection['gf_coverage_fraction'] = np.where(station_selection.gf_available, 1., 0.)
+    station_selection['sampling_compatible'] = station_selection['selection_status'].isin(['selected','azimuth_excluded','manual_drop_after'])
+    station_selection['sampling_reason'] = np.where(station_selection['sampling_compatible'], station_selection.get('sampling_reason','native_sampling_eligible'), station_selection['selection_reason'])
+    station_selection['working_sampling_rate_hz'] = np.where(station_selection.gf_requested, float(data.samprate), np.nan)
+    station_selection['processing_sampling_rate_hz'] = station_selection.station_id.map({
+        _native_station_id(st): float(raw[0].stats.sampling_rate) for st,raw in zip(inputs.stations, inputs.data_raw)})
+    station_selection['noise_preparation_rate_hz'] = station_selection.station_id.map(getattr(data,'_noise_sampling_adjustments',{}))
+    station_selection.to_csv(station_selection_path,index=False)
+    gf_info['numerical_configuration'] = {key: getattr(data, key, None) for key in ('samprate','max_samprate','tl','freq','xl','npts_slice','npts_elemse')}
+    gf_info['n_receivers'] = len(gf_ids)
+    gf_info['n_active_receivers'] = len(active_ids)
+    gf_info['n_reserve_receivers'] = len(gf_ids-active_ids)
     grid_edge_report = diagnose_grid_edge(grid, centroid=solution.centroid)
     results = _build_results(
         solution,
@@ -6192,11 +7555,17 @@ def run_auto_cmt(
             jackknife_min_stations=int(jackknife_config["jackknife_min_stations"]),
             threads=int(threads),
         )
+        results.update(_collective_jackknife_results(
+            solution, data, cova, results["station_jackknife"], candidate_pool,
+            active_ids, selection_options, gf_ids, jackknife_config, crosscovariance,
+        ))
         # The cached station normal equations are an internal acceleration aid,
         # not part of the public solution/grid API. Release them once consumed.
         _clear_station_normal_equation_cache(solution)
     else:
-        results["station_jackknife"] = None
+        for name in ("station_jackknife", "jackknife_pairwise", "jackknife_summary", "jackknife_combinations",
+                 "conditional_station_jackknife", "conditional_jackknife_pairwise", "conditional_jackknife_summary"):
+            results[name] = None
     result_paths = _write_result_tables(
         results, results_path, save_posterior_cells=bool(save_posterior_cells)
     )
@@ -6220,9 +7589,20 @@ def run_auto_cmt(
         "adaptive_history": adaptive_history,
         "adaptive_grid": bool(adaptive_grid),
         "adaptive_grid_search": dict(adaptive_config),
-        "drop_stations": None if drop_stations is None else ([drop_stations] if isinstance(drop_stations, str) else list(drop_stations)),
+        "drop_stations": (
+            {"before": list(before_drops), "after": list(after_drops)}
+            if isinstance(drop_stations, Mapping) else
+            None if drop_stations is None else list(before_drops)
+        ),
+        "waveform_qc": dict(qc_config),
+        "channel_fallback": bool(channel_fallback),
+        "azimuth_selection_after_qc": bool(azimuth_selection_after_qc),
+        "mouse_upstream": bool(mouse_upstream),
+        "mouse_s": mouse_s,
+        "detect_mouse": bool(detect_mouse),
         "azimuth_control": dict(azimuth_config),
         "station_jackknife": dict(jackknife_config),
+        "frequency_settings": dict(frequency_settings),
         "station_selection": station_selection,
         "station_selection_path": station_selection_path,
         "crust_file": case_crust_file if gf_source == "axitra" else None,
@@ -6241,12 +7621,19 @@ def run_auto_cmt(
     # kept in run["plot_errors"] and reported as warnings
     plot_errors: list[str] = []
     run["plot_errors"] = plot_errors
+    (output_path / "plot_errors.log").unlink(missing_ok=True)
 
     def _render(label: str, func: Callable[[], Any], default: Any = None) -> Any:
         try:
             return func()
         except Exception as exc:
             plot_errors.append(f"{label}: {type(exc).__name__}: {exc}")
+            detail = traceback.format_exc()
+            try:
+                with (output_path / 'plot_errors.log').open('a', encoding='utf-8') as log:
+                    log.write(f"\n{label}\n{detail}\n")
+            except OSError as log_exc:
+                plot_errors.append(f"Could not write plot_errors.log: {log_exc}\n{detail}")
             warnings.warn(f"BayesISOLA {label} failed: {type(exc).__name__}: {exc}", RuntimeWarning, stacklevel=2)
             return default
 
@@ -6279,7 +7666,9 @@ def run_auto_cmt(
         plot_preset=plot_preset,
         html_output=html_output,
         use_noise=use_noise,
-        detect_mouse=bool(detect_mouse),
+        # Upstream mode reuses component flags; it intentionally does not
+        # refit the detector solely to generate native HTML Mouse figures.
+        detect_mouse=bool(detect_mouse and not mouse_upstream),
     ), default=(None, [], None))
 
     run["plot"] = plot_object

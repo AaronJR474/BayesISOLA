@@ -29,11 +29,16 @@ Geophysical Journal International, 210(2), 693--705.
    BayesISOLA.gf_helpers
    BayesISOLA.syngine
    BayesISOLA.workflows
+   BayesISOLA.cmt_prune
 
 Installation
 ------------
 
-Binary release wheels are built for Linux x86_64 and Windows x86_64. They contain the compiled Axitra executables, so a Fortran compiler is not required at runtime when installing a release wheel. A downloaded wheel can be installed with::
+Release wheels target Linux x86_64 and Windows x86_64. Install from PyPI using::
+
+   python -m pip install --upgrade --only-binary=BayesISOLA BayesISOLA
+
+Compatible wheels contain the compiled Axitra executables, so a Fortran compiler is not required at runtime when installing a release wheel. A downloaded wheel can be installed with::
 
    python -m pip install /path/to/bayesisola-<version>-<platform>.whl
 
@@ -68,6 +73,8 @@ All inputs required by the SAC example are included under ``examples/input``. In
 
 Automated workflow
 ------------------
+
+The optional ``BayesISOLA.cmt_prune.auto_prune`` operation evaluates a bounded set of alternative station networks after a completed baseline; it is not called automatically.
 
 The automated centroid-moment-tensor workflow is available through ``BayesISOLA.workflows.run_auto_cmt``. Reusable velocity-model and Green's-function preparation utilities are provided by ``BayesISOLA.gf_helpers``. Axitra remains the default Green's-function backend; the corrected EarthScope Syngine backend is available through the workflow's explicit ``gf_source`` interface.
 
@@ -110,6 +117,7 @@ Module summary
    BayesISOLA.gf_helpers
    BayesISOLA.syngine
    BayesISOLA.workflows
+   BayesISOLA.cmt_prune
 
 Indices and tables
 ==================

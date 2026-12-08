@@ -72,7 +72,8 @@ def test_load_data_creates_nested_output_and_writes_utf8_log(tmp_path):
     assert "Vackář — Gallovič — Burjánek" in text
 
 def test_load_data_close(tmp_path):
-    data = BayesISOLA.load_data(outdir=tmp_path)
+    module = _load_load_data_module()
+    data = module.load_data(outdir=tmp_path)
 
     assert not data.logfile.closed
 

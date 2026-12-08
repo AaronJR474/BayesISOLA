@@ -204,6 +204,22 @@ Worked example
 ``examples/run_auto_cmt_example.ipynb`` demonstrates ``run_auto_cmt`` together
 with multiple velocity-model and Green's-function configurations.
 
+Station-network diagnostics and optional pruning
+------------------------------------------------
+
+Enable ``station_jackknife`` to obtain the primary LOO, collective and informed
+network results. With compatible reserve GFs, both omission and substitution
+hypotheses can be evaluated on the final fixed grid. A conditional scan may
+investigate a leading omission pair. All diagnostics are separate from the
+preferred baseline solution. See :mod:`BayesISOLA.cmt_prune` for the optional
+post-inversion network selection, or use ``drop_stations`` manually.
+
+Frequency limits ``freqmin`` / ``freqmax`` are requested bounds; ``wavelengths``
+and ``s_velocity`` control the distance-dependent upper limit. Set
+``wavelengths=None`` to disable the cap. The per-operation adaptive limits
+``adaptive_max_expansions`` and ``adaptive_max_refinements`` are constrained by
+``adaptive_max_total_reruns``; specify that combined limit when changing either.
+
 API reference
 -------------
 

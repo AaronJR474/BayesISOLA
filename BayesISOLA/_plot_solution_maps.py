@@ -238,10 +238,10 @@ def plot_map_backend(self, x, y, s, CN, MT, color, width, highlight, xmin, xmax,
 	else:
 		plt.figure(figsize=(abs(xdiff/ydiff)*11+2+bool(s)*2, 14)) # FIXME
 	ax = plt.gca()
-	#if xmin != ymin or xmax != ymax:
-	plt.axis('equal')
-	plt.xlim(xmin, xmax)
-	plt.ylim(ymin, ymax)
+	# Keep the requested grid limits while adjusting the physical axes box.
+	ax.set_aspect('equal', adjustable='box')
+	ax.set_xlim(xmin, xmax)
+	ax.set_ylim(ymin, ymax)
 	if xlabel: plt.xlabel(xlabel)
 	if ylabel: plt.ylabel(ylabel)
 	if title: plt.title(title)

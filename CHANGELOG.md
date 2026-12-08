@@ -2,6 +2,127 @@
 
 All notable changes to BayesISOLA are documented in this file.
 
+## [0.4.0] - Unreleased
+
+### Optional automatic CMT pruning
+
+- Add `BayesISOLA.cmt_prune.auto_prune` as an explicit post-inversion operation.
+  Uses computed collective candidates and stops at the first acceptable full
+  trial (at most two, both relative to the original network). Does not call an
+  external CMT catalogue or automatically alter `run_auto_cmt`.
+- Verify network, retained component/weight/frequency/sampling consistency,
+  compact consensus and, for changed sources, comparative held-out errors.
+  Preserve the baseline and alternatives, export decision/trial audits and
+  report boundary limitations independently. The policy is not a source-quality
+  classifier. No ambiguous-source fallback or recursive pruning.
+- Add blind-export replay and orchestration regression tests, refreshed README
+  and API documentation, and release-validation instructions.
+
+### Conditional diagnostics, frequency controls and plotting
+
+- Screen informed network hypotheses using 0.25 pp common-network VR gain in
+  addition to residual and mechanism evidence; conditionally repeat LOO for one
+  leading omission pair and consider up to four third-omission alternatives.
+  Add station energy concentration, normalized baseline-relative tensor distance,
+  parent metadata and separate conditional outputs.
+- Expose `wavelengths` and `s_velocity` in the automated workflow; `None`
+  disables the distance cap. Export requested/effective bands and exclude
+  unusable bands before GF preparation.
+- Fix native diagnostic input-log ownership, map aspect handling and local plot
+  settings, and preserve rendering traceback and final active-station metadata.
+
+### Collective jackknife, station inventory and reserve GFs
+
+- Extended `station_jackknife` with nested `consensus_values` (defaults:
+  2/3 support, 20-degree compact groups, 40-degree strong disagreement,
+  six valid omissions and 2/3 valid fraction) and opt-in `reserve_station_gf`.
+  Existing calls remain supported. No automatic pruning or preferred-source
+  selection is performed within the inversion.
+- Export complete LOO tensors, absolute centroid parameters, common-network
+  fit, group memberships, pairwise Kagan/full-tensor distances and collective
+  stability diagnostics. Consensus uses only conventional active-station LOO.
+- Bounded informed omission and substitution diagnostics use cached fixed-grid
+  normal equations and deterministic replacement selection. When compatible
+  reserve statistics are unavailable, report predicted geometry and the reason
+  rather than inventing a replacement solution. No exhaustive subset search.
+- Optional upfront Axitra reserve GFs preserve distinct active and reserve
+  populations. Extended station-selection inventory includes preparation,
+  sampling, sector/reserve ranks and GF coverage. Added `jackknife_pairwise`,
+  `jackknife_summary` and `jackknife_combinations` CSV/result tables.
+
+### Acquisition, sampling and GF reliability
+
+- Recognize transient HTTP 502/504 and other retryable network errors, with
+  bounded backoff and jitter for discovery, initialization and station downloads.
+- Validate actual sampling rates against the requested band and native working
+  sampling requirements, rather than excluding LH categorically. Harmonize
+  incompatible integer-rate networks after response correction; handle odd
+  noise-decimation ratios without modifying the original signal windows.
+- Preflight waveform preparation before expensive GF generation; isolate
+  failed receivers and reselect from the eligible network when possible.
+- Check Axitra return status and required GF payloads, including adaptive stages;
+  automatic reuse repairs an incomplete cache once or fails explicitly.
+- Added offline workflow integration and numerical least-squares regression
+  tests for consensus, omissions, substitutions, mixed rates, retries and cache
+  recovery. The unchanged native engine and real FDSN/Axitra integration still
+  require validation in the full checkout (see `VALIDATION.md`).
+
+### Optional raw waveform QC and station selection
+
+- Added `BayesISOLA.waveform_qc`, including the original USGS gmprocess
+  ClipNet coefficients and indicators (MaxAmp, Histogram, Ping), gap detection,
+  sustained active flatlines, and optional band-limited SNR diagnostics.
+- `waveform_qc["ClipNet_threshold"]=0.2` exposes the original probability
+  rejection cutoff as a validated user setting without changing model weights.
+  The effective cutoff is included in per-candidate QC audit rows.
+- `waveform_qc["ClipNet_extrapolation"]=False` skips out-of-domain neural
+  network decisions instead of interpreting boundary-clamped estimates as
+  calibrated classifications. `True` reproduces upstream clipping behavior.
+- `channel_fallback=True` allows selection of usable alternate complete channel
+  families (including different FDSN location codes); `azimuth_selection_after_qc=True`
+  applies sector ranking after raw QC and optional early MouseTrap.
+- Persistent `drop_stations` lists ignore absent stations; ambiguous station
+  identifiers still raise informative errors.
+- `run_auto_cmt(drop_stations={"before": ..., "after": ...})` adds optional
+  staged manual exclusions. Early drops retain the historical behaviour and
+  permit alternative stations during azimuthal selection. Late drops remove
+  only the already selected stations without sector backfilling, and preserve
+  the minimum-station and minimum-sector checks. The station-selection audit
+  distinguishes `manual_drop` and `manual_drop_after`.
+- Legacy string, list or tuple `drop_stations` arguments remain before-stage
+  exclusions. Unrecognised mapping keys and invalid identifiers now fail
+  before acquisition; the run record retains the staged configuration.
+
+### Optional early native MouseTrap with cached component decisions
+
+- Top-level `detect_mouse` remains the global enable/disable switch (default
+  `True`). QC's `detect_mouse` (also default `True`) selects **upstream** native
+  MouseTrap when waveform QC is enabled; setting the QC key `False` retains
+  the original downstream route. No separate `mouse_stage` option.
+- `mouse_s=70.0` (seconds, configurable) is the **same minimum requested
+  pre-origin waveform duration in both MouseTrap modes**. Covariance-based
+  waveform-window calculations may request longer records. The upstream
+  coverage guard uses the same setting.
+- Upstream candidate assessments reuse the original native MouseTrap fitting
+  algorithm and thresholds. Decisions are cached with waveform/StationXML,
+  event/station geometry and `mouse_s` hashes, then applied downstream without
+  recomputing the fit. Unevaluated records are explicitly distinguished from
+  clean records. Legacy downstream mode remains available for comparison.
+- The native `MouseTrap.py` numerical core is unchanged. For acceleration-input
+  poles-and-zeros, a temporary zero at the origin converts the synthetic
+  disturbance response; the original StationXML response is unchanged.
+- Added public regression coverage for feature-equivalent ClipNet inference,
+  fallback selection, station exclusion lists, MouseTrap response conventions,
+  cache invalidation, adjustable waveform windows and the stage-selection API.
+  The focused source-level QC and staged-drop tests are not a substitute
+  for a complete installed-package or full numerical inversion regression;
+  these remain release gates before publishing platform wheels.
+
+**Citation:** Kleckner, J. K., et al. (2022), *Automated Detection of Clipping
+in Broadband Earthquake Records*, *Seismological Research Letters*, 93(2A),
+880–896, https://doi.org/10.1785/0220210028. Adapted from USGS gmprocess;
+see `BayesISOLA/data/nn_clipping/UPSTREAM.md` for licence and provenance.
+
 ## [0.3.0] - 2026-11-05
 
 ### Performance

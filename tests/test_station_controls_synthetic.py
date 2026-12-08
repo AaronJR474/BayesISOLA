@@ -29,7 +29,15 @@ def test_public_option_normalization():
     assert wf._normalize_azimuth_control(None)["azimuth_selection"] is False
 
     jackknife = wf._normalize_station_jackknife(True)
-    assert jackknife == {"enabled": True, "jackknife_min_stations": 4}
+    assert jackknife == {
+        "enabled": True, "jackknife_min_stations": 4,
+        "reserve_station_gf": False,
+        "consensus_values": {
+            "min_frac": 2 / 3, "max_kagan_deg": 20.0,
+            "strong_disagreement_deg": 40.0, "min_valid_loo": 6,
+            "min_valid_frac": 2 / 3,
+        },
+    }
     assert wf._normalize_station_jackknife(None)["enabled"] is False
     assert wf._normalize_station_jackknife(False)["enabled"] is False
 

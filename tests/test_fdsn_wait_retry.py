@@ -52,6 +52,7 @@ def patched(monkeypatch):
     sleeps = []
     clock = {"now": ORIGIN + 3600}
     monkeypatch.setattr(workflows.time, "sleep", sleeps.append)
+    monkeypatch.setattr(workflows.random, "uniform", lambda a, b: 1.0)
     monkeypatch.setattr(UTCDateTime, "now", classmethod(lambda cls: clock["now"]))
     monkeypatch.setattr(workflows, "_raw_inputs_match_request", lambda *args, **kwargs: (True, "ok"))
     return sleeps, clock
@@ -60,7 +61,7 @@ def patched(monkeypatch):
 def _run(tmp_path, client, stations, **kwargs):
     return workflows.get_mseed_stationxml(
         "test", ORIGIN, 174.0, -41.0, 10.0, t_before=60.0, t_after=480.0, max_radius_km=200.0,
-        output_dir=tmp_path, station_df=_station_df(*stations), client=client, overwrite=True, **kwargs,
+        output_dir=tmp_path, station_df=_station_df(*stations), client=client, overwrite=True, download_workers=1, **kwargs,
     )
 
 
@@ -113,7 +114,7 @@ def test_raises_after_max_attempts(tmp_path, patched):
     with pytest.raises(ValueError, match="No station waveforms were acquired successfully"):
         _run(tmp_path, client, ["AAA"], max_download_attempts=3)
     assert client.waveform_calls == ["AAA"] * 3
-    assert sleeps == [60.0, 60.0]
+    assert sleeps == [60.0, 120.0]
     log = pd.read_csv(tmp_path / "metadata" / "download_log.csv")
     assert list(log["status"]) == ["download_retry", "download_retry", "download_failed"]
     assert list(log["download_attempt"]) == [1, 2, 3]
